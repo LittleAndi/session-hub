@@ -18,6 +18,14 @@ window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  cl
 
 Both processes are the same program, so there is one file to build and install.
 
+## Inside the hub
+
+One thread owns every session and handles one message at a time: requests from windows, lines from Claude Code, and the ends of processes. Nothing is shared and nothing polls. Work that takes time belongs on another thread that reports back to the same queue.
+
+Each process has a keeper thread that waits for its end and kills it if it won't go. A message to a session whose last process is still ending waits for that end, so two never write one conversation. On Windows each session is in a job object of its own, which also takes what it left running and an `npm` install's `claude.cmd` with it.
+
+`hub.log` names sessions by the start of their id. Their names are the person's words, and error output may quote the conversation.
+
 ## What the trial taught us
 
 These cost time to find. Keep them in mind when writing the real version.
@@ -34,7 +42,7 @@ These cost time to find. Keep them in mind when writing the real version.
 
 **Windows**
 - Each copy of a socket keeps its own read timeout. Clear it on the copy that reads, or the hub goes deaf after a few seconds.
-- A job object with "kill on close" ends the sessions when the hub ends, however it ends.
+- A job object with "kill on close" ends a session when the hub ends, however it ends.
 - Start processes without a console window, and the hub detached from the window.
 
 **Two writers**

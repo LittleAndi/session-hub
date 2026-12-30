@@ -1,4 +1,5 @@
 //! What the window needs to know about a session, apart from its conversation.
+use crate::conversation::Item;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -52,4 +53,22 @@ impl Need {
     pub fn is_question(&self) -> bool {
         self.tool == "AskUserQuestion"
     }
+}
+
+/// What the hub tells a window. Applied in order they give the hub's own view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "update", rename_all = "lowercase")]
+pub enum Update {
+    /// A whole session. It replaces what was known about it.
+    Whole {
+        session: Session,
+        items: Vec<Item>,
+        live: String,
+    },
+    /// Something other than the conversation changed.
+    Changed { session: Session },
+    /// More of a conversation. The live text is part of it now, so it starts over from nothing.
+    Items { id: String, items: Vec<Item> },
+    /// More of the text that Claude is writing.
+    Live { id: String, more: String },
 }

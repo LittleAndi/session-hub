@@ -1,32 +1,16 @@
 //! Runs the hub's command line against the stand-in, and checks that it gives what the hub has to handle.
+mod common;
+
+use common::{Folder, STAND_IN};
 use hub::launch::Launch;
 use hub_core::conversation::{Item, Kind, items_of};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 use uuid::Uuid;
-
-/// A folder of its own for each test, with a space and Swedish letters in its name.
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("hub test åäö {}", Uuid::new_v4()));
-        std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(p.join("role.txt"), "You are a test.").unwrap();
-        std::fs::write(p.join("mcp.json"), "{}").unwrap();
-        Folder(p)
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 struct Session {
     child: Child,
@@ -36,8 +20,10 @@ struct Session {
 
 impl Session {
     fn start(folder: &Folder, session: Uuid, resume: bool) -> Self {
+        std::fs::write(folder.0.join("role.txt"), "You are a test.").unwrap();
+        std::fs::write(folder.0.join("mcp.json"), "{}").unwrap();
         let mut c = Launch {
-            claude: Path::new(env!("CARGO_BIN_EXE_claude-stand-in")),
+            claude: Path::new(STAND_IN),
             session,
             resume,
             name: "test",

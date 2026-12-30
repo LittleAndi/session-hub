@@ -272,13 +272,18 @@ impl Claude {
 
     /// Write a text word by word, then the whole of it, as Claude Code does.
     fn say(&mut self, text: &str, pause: Duration) -> Result<(), Cut> {
+        let mut said = 0;
         for word in text.split_inclusive(' ') {
             self.stream(word);
+            said += word.len();
             if pause.is_zero() {
                 continue;
             }
             match self.input.recv_timeout(pause) {
-                Ok(v) if self.receive(&v) => return Err(Cut::Interrupted),
+                Ok(v) if self.receive(&v) => {
+                    self.assistant(json!({"type":"text","text":text[..said]}));
+                    return Err(Cut::Interrupted);
+                }
                 // Closed input doesn't stop a turn that needs no answer.
                 Err(RecvTimeoutError::Disconnected) => std::thread::sleep(pause),
                 _ => {}

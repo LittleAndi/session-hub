@@ -64,6 +64,14 @@ pub fn items_of(line: &Value) -> Vec<Item> {
         return vec![];
     }
     let content = &line["message"]["content"];
+    // The stream and the transcript spell it differently.
+    if line["is_api_error_message"] == true || line["isApiErrorMessage"] == true {
+        return vec![Item::new(
+            Kind::Error,
+            "The turn failed",
+            result_text(content),
+        )];
+    }
     if let Some(t) = content.as_str() {
         return text_item(kind, t).into_iter().collect();
     }
@@ -90,6 +98,14 @@ fn item_of_block(kind: Kind, b: &Value) -> Option<Item> {
 
 fn text_item(kind: Kind, t: &str) -> Option<Item> {
     let t = t.trim();
+    if t.starts_with("[Request interrupted by user") {
+        return Some(Item::new(Kind::Note, "", "Interrupted"));
+    }
+    // What a command such as a change of model says when it has run.
+    let said = t.strip_prefix("<local-command-stdout>");
+    if let Some(said) = said.and_then(|t| t.strip_suffix("</local-command-stdout>")) {
+        return (!said.trim().is_empty()).then(|| Item::new(Kind::Note, "", said.trim()));
+    }
     (!t.is_empty() && !t.starts_with("<system-reminder>")).then(|| Item::new(kind, "", t))
 }
 
@@ -160,6 +176,27 @@ mod tests {
         assert_eq!(got[0].title, "failed");
         assert_eq!(got[0].text, "bad\n[image]");
         assert_eq!(got[0].tool_id, "t1");
+    }
+
+    #[test]
+    fn what_claude_code_says_itself_is_not_the_persons_or_claudes() {
+        let user = |t: &str| json!({"type":"user","message":{"content":t}});
+        for (line, item) in [
+            (
+                json!({"type":"assistant","is_api_error_message":true,"message":{"content":[{"type":"text","text":"API Error: 400"}]}}),
+                Item::new(Kind::Error, "The turn failed", "API Error: 400"),
+            ),
+            (
+                user("[Request interrupted by user for tool use]"),
+                Item::new(Kind::Note, "", "Interrupted"),
+            ),
+            (
+                user("<local-command-stdout>Set model to opus</local-command-stdout>"),
+                Item::new(Kind::Note, "", "Set model to opus"),
+            ),
+        ] {
+            assert_eq!(items_of(&line), [item]);
+        }
     }
 
     #[test]
