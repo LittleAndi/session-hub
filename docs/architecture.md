@@ -26,6 +26,8 @@ Each process has a keeper thread that waits for its end and kills it if it won't
 
 Everything is in `%LOCALAPPDATA%\SessionHub`. Each session has a folder under `sessions` with its record in `session.json`, replaced in one step, and its conversation as shown in `conversation.jsonl`, one item per line. The record has a version. The transcript that Claude Code resumes from is its own, under `.claude\projects`.
 
+A record says when a turn is under way and which messages came since the last finished one. After a restart the hub goes on with such turns: it tells Claude what happened, and sends again what Claude's transcript shows it never got. After three tries in a row without a finished turn it leaves the session to the person. An orchestrator is told when one of its sessions fails, since such a session sends no report.
+
 `hub.log` names sessions by the start of their id. Their names are the person's words, and error output may quote the conversation.
 
 ## What the trial taught us

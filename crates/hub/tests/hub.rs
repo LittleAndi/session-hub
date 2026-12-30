@@ -525,6 +525,27 @@ fn an_orchestrator_starts_a_session_and_hears_from_it() {
 }
 
 #[test]
+fn an_orchestrator_hears_when_a_session_fails() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    for (name, brief, what) in [
+        ("a", "die", "Session a stopped unexpectedly"),
+        ("b", "fail", "Session b had an error"),
+    ] {
+        let mut window = Window::on_only(&hub, "Beställningar");
+        let start = json!({"name":name,"role":"delivery","brief":brief});
+        send(&hub, &id, &call("start_session", start)).unwrap();
+        window.until(what, |w| {
+            w.items
+                .iter()
+                .any(|i| i.kind == Kind::Report && i.text.contains(what))
+        });
+    }
+    quit(&hub);
+}
+
+#[test]
 fn a_session_only_reaches_its_own() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
@@ -701,13 +722,98 @@ fn sessions_end_when_the_hub_is_killed() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // The next hub has the conversation, and nothing that looks as if it were still going on.
+    // The next hub has the conversation. The folder is gone, so it can't go on, and says so.
     let hub = hub_in(&folder);
-    let Update::Whole { session, items, .. } = all(&hub, 1).remove(0) else {
+    let mut window = Window::on(&hub);
+    window.until("told", |w| w.items.len() == 2);
+    assert_eq!(window.items[0], Item::new(Kind::User, "", "slow"));
+    assert_eq!(window.items[1].title, "The work could not go on");
+    assert_eq!(window.state, State::Stopped);
+    quit(&hub);
+}
+
+#[test]
+fn work_that_was_cut_off_goes_on() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "permission").unwrap();
+    window.until("asked", |w| w.needs.len() == 1);
+    // Claude hasn't been given this one yet when the hub ends.
+    send(&hub, &id, "and this").unwrap();
+    quit(&hub);
+
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    window.until_said("You said: and this");
+    let from_hub: Vec<_> = window
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Report)
+        .collect();
+    assert_eq!(from_hub.len(), 1);
+    assert!(
+        from_hub[0]
+            .text
+            .contains("not an answer or a refusal from the person")
+    );
+    let shown = window.items.iter().filter(|i| i.text == "and this").count();
+    assert_eq!(shown, 1);
+    // What was asked is gone. The session has to ask again.
+    assert!(window.needs.is_empty());
+    quit(&hub);
+
+    // Nothing is left to go on with.
+    let hub = hub_in(&folder);
+    let Update::Whole { session, .. } = all(&hub, 1).remove(0) else {
         panic!("a window gets whole sessions first");
     };
     assert_eq!(session.state, State::Stopped);
-    assert_eq!(items, [Item::new(Kind::User, "", "slow")]);
+    quit(&hub);
+}
+
+#[test]
+fn a_session_that_was_stopped_stays_stopped() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "slow").unwrap();
+    window.until("writing", |w| !w.live.is_empty());
+    stop(&hub, &id);
+    window.until("stopped", |w| w.state == State::Stopped);
+    quit(&hub);
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    window.until("there", |w| !w.items.is_empty());
+    assert_eq!(window.state, State::Stopped);
+    quit(&hub);
+}
+
+#[test]
+fn work_that_never_finishes_is_not_tried_for_ever() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "slow").unwrap();
+    window.until("writing", |w| !w.live.is_empty());
+    quit(&hub);
+    // The hub ends before each try has come anywhere.
+    for _ in 0..3 {
+        quit(&hub_in(&folder));
+    }
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    window.until("told", |w| {
+        w.items.last().is_some_and(|i| i.kind == Kind::Error)
+    });
+    assert_eq!(window.last().title, "The work was cut off");
+    assert_eq!(window.state, State::Stopped);
+    // The person can still go on.
+    send(&hub, &id, "hello").unwrap();
+    window.until_said("You said: hello");
     quit(&hub);
 }
 

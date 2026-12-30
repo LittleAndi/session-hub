@@ -370,6 +370,7 @@ impl Claude {
     fn result(&self, mut v: Value) {
         v["type"] = "result".into();
         v["total_cost_usd"] = 0.01.into();
+        v["queued_turn_count"] = self.queued.len().into();
         self.out(v);
     }
 

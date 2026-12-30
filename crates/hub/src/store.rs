@@ -27,6 +27,15 @@ pub struct Record {
     pub brief: String,
     #[serde(default)]
     pub reports: Vec<Report>,
+    /// A turn is under way. The next hub goes on with it if this one ends first.
+    #[serde(default)]
+    pub in_turn: bool,
+    /// Messages since the last finished turn. Claude may not have seen the last of them.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
+    /// How many times in a row a hub has gone on with a turn without the turn ever finishing.
+    #[serde(default)]
+    pub resumed: u32,
 }
 
 /// What a report can be about. The delivery skills in claude-skills use the same words.
@@ -181,6 +190,9 @@ mod tests {
                 at: 1,
                 delivered: true,
             }],
+            in_turn: true,
+            unanswered: vec!["hi".into()],
+            resumed: 1,
         }
     }
 

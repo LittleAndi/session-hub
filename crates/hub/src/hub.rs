@@ -8,7 +8,7 @@ use crate::process::{Output, Process};
 use crate::roles::{MARK, instructions};
 use crate::store::{KINDS, Record, Report, Store, VERSION};
 use crate::tools::{Call, Desk, Tools, settings};
-use hub_core::claude::{claude_path, projects_dir, transcript_in};
+use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
 use hub_core::session::{Need, Role, Session, State, Update};
 pub use hub_core::wire::NewSession;
@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 /// How long a session gets to end by itself. Claude Code saves its transcript meanwhile.
 const TIME_TO_END: Duration = Duration::from_secs(8);
+
+/// After this many tries a turn that never finishes is left to the person.
+const TRIES: u32 = 3;
 
 pub struct Config {
     /// The hub's own files.
@@ -51,6 +54,11 @@ impl std::fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
+
+const CUT_OFF: &str = "[hub] The hub was restarted in the middle of your turn. A tool call, permission request or \
+question that was open then was cut off. That was not an answer or a refusal from the person. Check what was \
+already done, then continue the same work from there, and ask again for what you still need. If the work was in \
+fact finished, just say so.";
 
 /// What went wrong, in words for the person.
 type Answer<T> = Result<T, String>;
@@ -118,7 +126,10 @@ impl Hub {
         };
         inner.log.note("hub started");
         inner.load();
-        let thread = std::thread::spawn(move || inner.run(&messages));
+        let thread = std::thread::spawn(move || {
+            inner.go_on();
+            inner.run(&messages);
+        });
         Ok(Hub {
             queue,
             thread: Mutex::new(Some(thread)),
@@ -295,6 +306,69 @@ impl Inner {
         self.log.note(&format!("sessions found: {n}"));
     }
 
+    /// Go on with the turns that the last hub's end cut off, so that nobody has to notice and ask.
+    fn go_on(&mut self) {
+        for at in 0..self.sessions.len() {
+            if !self.sessions[at].record.in_turn {
+                continue;
+            }
+            if self.sessions[at].record.session.state == State::Terminal {
+                continue;
+            }
+            if self.sessions[at].record.resumed >= TRIES {
+                self.note(at, "was cut off too many times in a row");
+                self.sessions[at].record.in_turn = false;
+                self.save(at);
+                let why = format!(
+                    "The hub has ended {TRIES} times in the middle of this turn, so it isn't tried again by itself. \
+                     Write something to go on."
+                );
+                self.add(
+                    at,
+                    vec![Item::new(Kind::Error, "The work was cut off", why)],
+                );
+                continue;
+            }
+            self.note(at, "goes on with a turn that was cut off");
+            self.sessions[at].record.resumed += 1;
+            self.save(at);
+            if let Err(e) = self.resume(at) {
+                self.add(
+                    at,
+                    vec![Item::new(Kind::Error, "The work could not go on", e)],
+                );
+            }
+        }
+    }
+
+    fn resume(&mut self, at: usize) -> Answer<()> {
+        let id = &self.sessions[at].record.session.id;
+        let transcript = transcript_in(&self.projects(), id);
+        let given = transcript.map(|t| messages_given(&t).unwrap_or_default());
+        self.launch(at)?;
+        let mut unseen = self.sessions[at].record.unanswered.clone();
+        if let Some(mut given) = given {
+            unseen.retain(|text| {
+                // A command is written down in another form, and must not run twice.
+                if text.starts_with('/') {
+                    return false;
+                }
+                let found = given.iter().rposition(|g| g == text);
+                found.map(|i| given.swap_remove(i)).is_none()
+            });
+            self.send(at, Kind::Report, CUT_OFF)?;
+        }
+        // They are in the conversation already.
+        unseen.iter().for_each(|t| self.sessions[at].say(t));
+        self.set_state(at, State::Working);
+        Ok(())
+    }
+
+    fn projects(&self) -> PathBuf {
+        let config = self.config.claude_config.as_ref();
+        config.map_or_else(projects_dir, |c| c.join("projects"))
+    }
+
     fn set_state(&mut self, at: usize, state: State) {
         if self.sessions[at].record.session.state != state {
             self.sessions[at].record.session.state = state;
@@ -352,6 +426,9 @@ impl Inner {
             permission_mode: new.permission_mode,
             brief: new.brief,
             reports: vec![],
+            in_turn: false,
+            unanswered: vec![],
+            resumed: 0,
         };
         let saved = self.store.save(&record);
         saved.map_err(|e| format!("The session could not be saved: {e}"))?;
@@ -380,6 +457,12 @@ impl Inner {
             self.launch(at)?;
             self.sessions[at].say(text);
         }
+        let record = &mut self.sessions[at].record;
+        record.in_turn = true;
+        if text != CUT_OFF {
+            record.unanswered.push(text.into());
+        }
+        self.save(at);
         self.add(at, vec![Item::new(kind, "", text)]);
         if self.sessions[at].record.session.needs.is_empty() {
             self.set_state(at, State::Working);
@@ -398,6 +481,13 @@ impl Inner {
         let r = &mut self.sessions[at];
         // Said to a session that was still ending, so nobody waits for it.
         r.waiting.clear();
+        if !self.quitting {
+            // The person wants it to end. When the hub ends, the next one goes on.
+            r.record.in_turn = false;
+            r.record.unanswered.clear();
+            self.save(at);
+        }
+        let r = &mut self.sessions[at];
         if r.process.as_ref().is_none_or(Process::is_stopping) {
             return;
         }
@@ -433,8 +523,7 @@ impl Inner {
             .map_err(|e| format!("The session's files could not be written: {e}"))?;
 
         let config = self.config.claude_config.as_ref();
-        let projects = config.map_or_else(projects_dir, |c| c.join("projects"));
-        let resume = transcript_in(&projects, &id).is_some();
+        let resume = transcript_in(&self.projects(), &id).is_some();
         let mut command = Launch {
             claude: &claude,
             session: id.parse().expect("made from a Uuid"),
@@ -482,7 +571,11 @@ impl Inner {
             self.note(at, &format!("ended, {how}"));
         } else {
             self.note(at, &format!("ended by itself, {how}"));
+            self.sessions[at].record.in_turn = false;
+            self.sessions[at].record.unanswered.clear();
+            self.save(at);
             self.add(at, vec![Item::new(Kind::Error, "Claude stopped", why)]);
+            self.tell_parent(at, "stopped unexpectedly");
         }
 
         let waiting = std::mem::take(&mut self.sessions[at].waiting);
@@ -507,6 +600,7 @@ impl Inner {
             // Every turn begins with one, also a turn that Claude Code starts itself.
             "system" if v["subtype"] == "init" => {
                 self.check_tools(at, v);
+                self.sessions[at].record.in_turn = true;
                 self.set_state(at, State::Working);
             }
             "stream_event" if v["parent_tool_use_id"].is_null() => {
@@ -790,6 +884,18 @@ impl Inner {
         let how = v["terminal_reason"].as_str().or(v["subtype"].as_str());
         self.note(at, &format!("turn ended, {}", how.unwrap_or("unknown")));
         let aborted = how.is_some_and(|h| h.starts_with("aborted"));
+        // Messages that came during the turn and get one of their own.
+        let queued = v["queued_turn_count"].as_u64().unwrap_or(0) as usize;
+        if !self.quitting {
+            let record = &mut self.sessions[at].record;
+            let answered = record.unanswered.len().saturating_sub(queued);
+            record.unanswered.drain(..answered);
+            record.in_turn = queued > 0;
+            if v["is_error"] != true {
+                record.resumed = 0;
+            }
+            self.save(at);
+        }
         let r = &self.sessions[at];
         // A refused request has said so in the conversation already.
         let told = r.items.last().is_some_and(|i| i.kind == Kind::Error);
@@ -800,6 +906,25 @@ impl Inner {
         }
         if self.sessions[at].record.session.needs.is_empty() {
             self.set_state(at, State::Idle);
+        }
+        if v["is_error"] == true && !aborted {
+            self.tell_parent(at, "had an error and has stopped working");
+        }
+    }
+
+    /// An orchestrator waits for reports, and a session that failed sends none.
+    fn tell_parent(&mut self, at: usize, what: &str) {
+        let s = &self.sessions[at].record.session;
+        let Some(parent) = s.parent.as_ref().and_then(|p| self.find(p).ok()) else {
+            return;
+        };
+        let text = format!(
+            "{MARK} Session {} {what}. It won't go on by itself. Write to it with message_session to have it go on, \
+             or tell the person if it keeps failing.",
+            s.name
+        );
+        if let Err(e) = self.send(parent, Kind::Report, &text) {
+            self.note(parent, &format!("did not hear of a failure: {e}"));
         }
     }
 }
