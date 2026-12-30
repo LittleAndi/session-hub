@@ -24,6 +24,8 @@ One thread owns every session and handles one message at a time: requests from w
 
 Each process has a keeper thread that waits for its end and kills it if it won't go. A message to a session whose last process is still ending waits for that end, so two never write one conversation. On Windows each session is in a job object of its own, which also takes what it left running and an `npm` install's `claude.cmd` with it.
 
+Everything is in `%LOCALAPPDATA%\SessionHub`. Each session has a folder under `sessions` with its record in `session.json`, replaced in one step, and its conversation as shown in `conversation.jsonl`, one item per line. The record has a version. The transcript that Claude Code resumes from is its own, under `.claude\projects`.
+
 `hub.log` names sessions by the start of their id. Their names are the person's words, and error output may quote the conversation.
 
 ## What the trial taught us

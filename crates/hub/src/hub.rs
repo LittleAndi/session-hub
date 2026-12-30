@@ -5,6 +5,7 @@
 use crate::launch::Launch;
 use crate::log::Log;
 use crate::process::{Output, Process};
+use crate::store::{Record, Store, VERSION};
 use hub_core::claude::{claude_path, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
 use hub_core::session::{Need, Role, Session, State, Update};
@@ -13,7 +14,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// How long a session gets to end by itself. Claude Code saves its transcript meanwhile.
@@ -36,6 +37,8 @@ pub struct NewSession {
     pub folder: PathBuf,
     pub model: String,
     pub permission_mode: String,
+    /// What it was started to do. Empty for one that the person started.
+    pub brief: String,
 }
 
 #[derive(Debug)]
@@ -87,6 +90,7 @@ impl Hub {
         let (queue, messages) = channel();
         let mut inner = Inner {
             log: Log::open(&config.data),
+            store: Store::new(&config.data),
             config,
             queue: queue.clone(),
             sessions: vec![],
@@ -96,6 +100,7 @@ impl Hub {
             lock,
         };
         inner.log.note("hub started");
+        inner.load();
         let thread = std::thread::spawn(move || inner.run(&messages));
         Ok(Hub { queue, thread })
     }
@@ -142,6 +147,7 @@ impl Hub {
 
 struct Inner {
     log: Log,
+    store: Store,
     config: Config,
     queue: Sender<Message>,
     sessions: Vec<Run>,
@@ -153,8 +159,7 @@ struct Inner {
 }
 
 struct Run {
-    session: Session,
-    new: NewSession,
+    record: Record,
     items: Vec<Item>,
     /// What Claude is writing. It becomes an item when it is whole.
     live: String,
@@ -223,7 +228,7 @@ impl Inner {
     }
 
     fn find(&self, id: &str) -> Answer<usize> {
-        let at = self.sessions.iter().position(|r| r.session.id == id);
+        let at = self.sessions.iter().position(|r| r.record.session.id == id);
         at.ok_or("There is no such session.".into())
     }
 
@@ -231,15 +236,40 @@ impl Inner {
         self.windows.retain(|w| w.send(update.clone()).is_ok());
     }
 
-    fn tell_changed(&mut self, at: usize) {
-        let session = self.sessions[at].session.clone();
+    /// Something other than the conversation changed.
+    fn changed(&mut self, at: usize) {
+        self.save(at);
+        let session = self.sessions[at].record.session.clone();
         self.tell(&Update::Changed { session });
     }
 
+    fn save(&mut self, at: usize) {
+        if let Err(e) = self.store.save(&self.sessions[at].record) {
+            self.note(at, &format!("could not be saved: {e}"));
+        }
+    }
+
+    /// Take over what the last hub left.
+    fn load(&mut self) {
+        let (found, problems) = self.store.load();
+        for p in problems {
+            self.log.note(&p);
+        }
+        for (mut record, items) in found {
+            record.session.needs.clear();
+            if record.session.state != State::Terminal {
+                record.session.state = State::Stopped;
+            }
+            self.sessions.push(Run::new(record, items));
+        }
+        let n = self.sessions.len();
+        self.log.note(&format!("sessions found: {n}"));
+    }
+
     fn set_state(&mut self, at: usize, state: State) {
-        if self.sessions[at].session.state != state {
-            self.sessions[at].session.state = state;
-            self.tell_changed(at);
+        if self.sessions[at].record.session.state != state {
+            self.sessions[at].record.session.state = state;
+            self.changed(at);
         }
     }
 
@@ -250,13 +280,16 @@ impl Inner {
         let r = &mut self.sessions[at];
         r.items.extend(items.iter().cloned());
         r.live.clear();
-        let id = r.session.id.clone();
+        let id = r.record.session.id.clone();
+        if let Err(e) = self.store.append(&id, &items) {
+            self.note(at, &format!("conversation could not be saved: {e}"));
+        }
         self.tell(&Update::Items { id, items });
     }
 
     /// A line about a session in the log. The name is the person's own words, so the id has to do.
     fn note(&mut self, at: usize, what: &str) {
-        let s = &self.sessions[at].session;
+        let s = &self.sessions[at].record.session;
         let what = format!("{:?} {}: {what}", s.role, &s.id[..8]).to_lowercase();
         self.log.note(&what);
     }
@@ -273,22 +306,27 @@ impl Inner {
             self.find(p)?;
         }
         let id = Uuid::new_v4().to_string();
-        let run = Run {
+        let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+        let record = Record {
+            version: VERSION,
+            created: since_1970.map_or(0, |d| d.as_micros() as u64),
             session: Session {
                 id: id.clone(),
                 name: name.into(),
                 role: new.role,
-                parent: new.parent.clone(),
+                parent: new.parent,
                 state: State::Stopped,
                 needs: vec![],
             },
-            new,
-            items: vec![],
-            live: String::new(),
-            process: None,
-            number: 0,
-            waiting: vec![],
+            folder: new.folder,
+            model: new.model,
+            permission_mode: new.permission_mode,
+            brief: new.brief,
+            reports: vec![],
         };
+        let saved = self.store.save(&record);
+        saved.map_err(|e| format!("The session could not be saved: {e}"))?;
+        let run = Run::new(record, vec![]);
         self.tell(&run.whole());
         self.sessions.push(run);
         self.note(self.sessions.len() - 1, "created");
@@ -313,7 +351,7 @@ impl Inner {
             self.sessions[at].say(text);
         }
         self.add(at, vec![Item::new(Kind::User, "", text)]);
-        if self.sessions[at].session.needs.is_empty() {
+        if self.sessions[at].record.session.needs.is_empty() {
             self.set_state(at, State::Working);
         }
         Ok(())
@@ -334,7 +372,7 @@ impl Inner {
             return;
         }
         self.note(at, "asked to end");
-        if self.sessions[at].session.state != State::Idle {
+        if self.sessions[at].record.session.state != State::Idle {
             // Left to finish, it would work on with nobody to ask.
             self.interrupt(at);
         }
@@ -348,16 +386,15 @@ impl Inner {
         if r.process.is_some() {
             return Ok(());
         }
-        if !r.new.folder.is_dir() {
-            return Err(format!("The folder {} is gone.", r.new.folder.display()));
+        if !r.record.folder.is_dir() {
+            return Err(format!("The folder {} is gone.", r.record.folder.display()));
         }
         let claude = self.config.claude.clone().or_else(claude_path);
         let claude = claude.ok_or("Claude Code was not found on PATH.")?;
-        let id = r.session.id.clone();
-        let own = self.config.data.join("sessions").join(&id);
+        let id = r.record.session.id.clone();
+        let own = self.store.folder_of(&id);
         let (role_file, mcp_file) = (own.join("role.txt"), own.join("mcp.json"));
-        std::fs::create_dir_all(&own)
-            .and_then(|()| std::fs::write(&role_file, role_text(r.session.role)))
+        std::fs::write(&role_file, role_text(r.record.session.role))
             .and_then(|()| std::fs::write(&mcp_file, r#"{"mcpServers":{}}"#))
             .map_err(|e| format!("The session's files could not be written: {e}"))?;
 
@@ -368,10 +405,10 @@ impl Inner {
             claude: &claude,
             session: id.parse().expect("made from a Uuid"),
             resume,
-            name: &r.session.name,
-            folder: &r.new.folder,
-            model: &r.new.model,
-            permission_mode: &r.new.permission_mode,
+            name: &r.record.session.name,
+            folder: &r.record.folder,
+            model: &r.record.model,
+            permission_mode: &r.record.permission_mode,
             role_file: &role_file,
             mcp_file: &mcp_file,
         }
@@ -402,9 +439,9 @@ impl Inner {
         let r = &mut self.sessions[at];
         let asked_to = r.process.take().is_some_and(|p| p.is_stopping());
         r.live.clear();
-        r.session.needs.clear();
-        r.session.state = State::Stopped;
-        self.tell_changed(at);
+        r.record.session.needs.clear();
+        r.record.session.state = State::Stopped;
+        self.changed(at);
         // The rest of `why` is the error output, which may quote the conversation.
         let how = why.lines().next().unwrap_or("");
         if asked_to {
@@ -439,7 +476,7 @@ impl Inner {
                 if let Some(more) = v["event"]["delta"]["text"].as_str() {
                     let r = &mut self.sessions[at];
                     r.live.push_str(more);
-                    let id = r.session.id.clone();
+                    let id = r.record.session.id.clone();
                     self.tell(&Update::Live {
                         id,
                         more: more.into(),
@@ -449,12 +486,12 @@ impl Inner {
             "assistant" | "user" => self.add(at, items_of(v)),
             "control_request" => self.request(at, v),
             "control_cancel_request" => {
-                let needs = &mut self.sessions[at].session.needs;
+                let needs = &mut self.sessions[at].record.session.needs;
                 needs.retain(|n| v["request_id"] != n.id.as_str());
                 if needs.is_empty() {
-                    self.sessions[at].session.state = State::Working;
+                    self.sessions[at].record.session.state = State::Working;
                 }
-                self.tell_changed(at);
+                self.changed(at);
             }
             "result" => self.turn_ended(at, v),
             _ => {}
@@ -470,13 +507,13 @@ impl Inner {
                 {"subtype":"error","request_id":id,"error":"not supported by this host"}}));
             return;
         }
-        r.session.needs.push(Need {
+        r.record.session.needs.push(Need {
             id: id.into(),
             tool: q["tool_name"].as_str().unwrap_or("").into(),
             input: q["input"].clone(),
         });
-        r.session.state = State::Waiting;
-        self.tell_changed(at);
+        r.record.session.state = State::Waiting;
+        self.changed(at);
     }
 
     fn turn_ended(&mut self, at: usize, v: &Value) {
@@ -491,16 +528,27 @@ impl Inner {
             let why = why.or(how).unwrap_or("Claude Code didn't say why.");
             self.add(at, vec![Item::new(Kind::Error, "The turn failed", why)]);
         }
-        if self.sessions[at].session.needs.is_empty() {
+        if self.sessions[at].record.session.needs.is_empty() {
             self.set_state(at, State::Idle);
         }
     }
 }
 
 impl Run {
+    fn new(record: Record, items: Vec<Item>) -> Self {
+        Run {
+            record,
+            items,
+            live: String::new(),
+            process: None,
+            number: 0,
+            waiting: vec![],
+        }
+    }
+
     fn whole(&self) -> Update {
         Update::Whole {
-            session: self.session.clone(),
+            session: self.record.session.clone(),
             items: self.items.clone(),
             live: self.live.clone(),
         }

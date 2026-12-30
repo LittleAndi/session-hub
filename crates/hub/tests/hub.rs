@@ -32,6 +32,7 @@ fn session_in(folder: &Folder) -> NewSession {
         folder: work,
         model: "sonnet".into(),
         permission_mode: "manual".into(),
+        brief: String::new(),
     }
 }
 
@@ -280,6 +281,45 @@ fn the_log_has_no_conversation() {
     }
 }
 
+/// Every session as a window that has just opened gets it.
+fn all(hub: &Hub, sessions: usize) -> Vec<Update> {
+    let updates = hub.subscribe();
+    let next = || updates.recv_timeout(Duration::from_secs(20)).unwrap();
+    (0..sessions).map(|_| next()).collect()
+}
+
+#[test]
+fn everything_is_back_after_a_restart() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let parent = hub.create(session_in(&folder)).unwrap();
+    let child = NewSession {
+        name: "1412-gift-cards".into(),
+        role: Role::Delivery,
+        parent: Some(parent.clone()),
+        ..session_in(&folder)
+    };
+    hub.create(child).unwrap();
+    hub.send(&parent, "tool").unwrap();
+    window.until_said("It says **Hello**.");
+    hub.stop(&parent).unwrap();
+    window.until("stopped", |w| w.state == State::Stopped);
+    let before = all(&hub, 2);
+    hub.quit();
+
+    let hub = hub_in(&folder);
+    assert_eq!(all(&hub, 2), before);
+    let mut window = Window::on(&hub);
+    hub.send(&parent, "count").unwrap();
+    window.until("answered", |w| {
+        w.items
+            .iter()
+            .any(|i| i.text == "You have sent 2 messages.")
+    });
+    hub.quit();
+}
+
 /// Windows can't remove a folder that a running process works in, which shows whether the session is gone.
 /// Elsewhere this only checks that the hub can be killed, since nothing there ends the session at once.
 #[test]
@@ -311,6 +351,15 @@ fn sessions_end_when_the_hub_is_killed() {
         assert!(Instant::now() < end, "the session is still there: {e}");
         std::thread::sleep(Duration::from_millis(50));
     }
+
+    // The next hub has the conversation, and nothing that looks as if it were still going on.
+    let hub = hub_in(&folder);
+    let Update::Whole { session, items, .. } = all(&hub, 1).remove(0) else {
+        panic!("a window gets whole sessions first");
+    };
+    assert_eq!(session.state, State::Stopped);
+    assert_eq!(items, [Item::new(Kind::User, "", "slow")]);
+    hub.quit();
 }
 
 #[test]

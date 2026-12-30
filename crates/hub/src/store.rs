@@ -1,0 +1,238 @@
+//! What the hub keeps on disk: a folder per session, with its record and its conversation as shown.
+//!
+//! A session that can't be read is left alone and doesn't take the others with it.
+use hub_core::conversation::Item;
+use hub_core::session::Session;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+/// Raise it when an older hub would misread the files, and teach `read` to bring the old form up to date.
+/// A new field with a default doesn't need it.
+pub const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub version: u32,
+    /// Microseconds since 1970. Sessions are listed in this order.
+    pub created: u64,
+    #[serde(flatten)]
+    pub session: Session,
+    pub folder: PathBuf,
+    pub model: String,
+    pub permission_mode: String,
+    #[serde(default)]
+    pub brief: String,
+    #[serde(default)]
+    pub reports: Vec<Report>,
+}
+
+/// What a session told its orchestrator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    /// STARTED, QUESTION, PR, BLOCKED, IN_REVIEW, DONE or PARKED.
+    pub kind: String,
+    pub summary: String,
+    pub details: String,
+    /// Seconds since 1970.
+    pub at: u64,
+}
+
+pub struct Store(PathBuf);
+
+impl Store {
+    pub fn new(data: &Path) -> Self {
+        Store(data.join("sessions"))
+    }
+
+    pub fn folder_of(&self, id: &str) -> PathBuf {
+        self.0.join(id)
+    }
+
+    fn conversation_of(&self, id: &str) -> PathBuf {
+        self.folder_of(id).join("conversation.jsonl")
+    }
+
+    /// Replace the record in one step, so that a crash leaves either the old one or the new one.
+    pub fn save(&self, record: &Record) -> io::Result<()> {
+        let folder = self.folder_of(&record.session.id);
+        std::fs::create_dir_all(&folder)?;
+        let new = folder.join("session.new");
+        let mut f = File::create(&new)?;
+        f.write_all(&serde_json::to_vec_pretty(record)?)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(new, folder.join("session.json"))
+    }
+
+    pub fn append(&self, id: &str, items: &[Item]) -> io::Result<()> {
+        let mut lines = vec![];
+        for i in items {
+            serde_json::to_writer(&mut lines, i)?;
+            lines.push(b'\n');
+        }
+        let path = self.conversation_of(id);
+        let mut options = OpenOptions::new();
+        let mut f = options.create(true).read(true).append(true).open(path)?;
+        // After a crash the last line may be half written. The new one must not become part of it.
+        if f.metadata()?.len() > 0 {
+            let mut last = [0];
+            f.seek(SeekFrom::End(-1))?;
+            f.read_exact(&mut last)?;
+            if last != *b"\n" {
+                lines.insert(0, b'\n');
+            }
+        }
+        f.write_all(&lines)
+    }
+
+    /// Every session with its conversation, oldest first, and what couldn't be read.
+    pub fn load(&self) -> (Vec<(Record, Vec<Item>)>, Vec<String>) {
+        let (mut found, mut problems) = (vec![], vec![]);
+        for folder in std::fs::read_dir(&self.0).into_iter().flatten().flatten() {
+            let id = folder.file_name().to_string_lossy().into_owned();
+            match read(&folder.path().join("session.json"), &id) {
+                Ok(record) => {
+                    let items = File::open(self.conversation_of(&id)).map(read_items);
+                    found.push((record, items.unwrap_or_default()));
+                }
+                Err(e) => problems.push(format!("session {id} was left out: {e}")),
+            }
+        }
+        found.sort_by_key(|(r, _)| r.created);
+        (found, problems)
+    }
+}
+
+fn read(path: &Path, id: &str) -> Result<Record, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // The place in the file is enough. The value could be the person's words.
+    let bad = |e: serde_json::Error| format!("not readable at line {}", e.line());
+    let v: Value = serde_json::from_slice(&bytes).map_err(bad)?;
+    match v["version"].as_u64() {
+        Some(n) if n == u64::from(VERSION) => {}
+        Some(n) if n > u64::from(VERSION) => {
+            return Err(format!("a newer hub wrote it, version {n}"));
+        }
+        _ => return Err("it has no version that this hub knows".into()),
+    }
+    let record: Record = serde_json::from_value(v).map_err(|_| "a field is missing or wrong")?;
+    // The id also names the folder, and goes on Claude Code's command line.
+    let fits = record.session.id == id && uuid::Uuid::parse_str(id).is_ok();
+    fits.then_some(record).ok_or("its id is wrong".into())
+}
+
+/// Lines that can't be read are skipped.
+fn read_items(from: File) -> Vec<Item> {
+    BufReader::new(from)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_slice(&l).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_core::conversation::Kind;
+    use hub_core::session::{Role, State};
+    use uuid::Uuid;
+
+    fn store() -> Store {
+        Store::new(&std::env::temp_dir().join(format!("store-{}", Uuid::new_v4())))
+    }
+
+    fn record(created: u64) -> Record {
+        Record {
+            version: VERSION,
+            created,
+            session: Session {
+                id: Uuid::new_v4().to_string(),
+                name: "Räkna".into(),
+                role: Role::Delivery,
+                parent: Some("p".into()),
+                state: State::Working,
+                needs: vec![],
+            },
+            folder: "C:\\Workspace\\min mapp".into(),
+            model: "sonnet".into(),
+            permission_mode: "auto".into(),
+            brief: "Do it\nwell".into(),
+            reports: vec![Report {
+                kind: "DONE".into(),
+                summary: "It is done".into(),
+                details: "".into(),
+                at: 1,
+            }],
+        }
+    }
+
+    fn said(text: &str) -> Item {
+        Item::new(Kind::Assistant, "", text)
+    }
+
+    #[test]
+    fn gives_back_what_was_saved_in_order() {
+        let s = store();
+        let (second, first) = (record(2), record(1));
+        s.save(&second).unwrap();
+        s.save(&first).unwrap();
+        s.append(&first.session.id, &[said("one\ntwo"), said("three")])
+            .unwrap();
+        s.append(&first.session.id, &[said("four")]).unwrap();
+        let (found, problems) = s.load();
+        let items = vec![said("one\ntwo"), said("three"), said("four")];
+        assert_eq!(found, [(first, items), (second, vec![])]);
+        assert!(problems.is_empty());
+        std::fs::remove_dir_all(s.0).unwrap();
+    }
+
+    #[test]
+    fn a_half_written_line_costs_only_itself() {
+        let s = store();
+        let r = record(1);
+        let id = &r.session.id;
+        s.save(&r).unwrap();
+        s.append(id, &[said("one")]).unwrap();
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(s.conversation_of(id))
+            .unwrap();
+        // Cut in the middle of a letter, too.
+        f.write_all(b"{\"kind\":\"assistant\",\"text\":\"tv\xc3")
+            .unwrap();
+        drop(f);
+        s.append(id, &[said("three")]).unwrap();
+        assert_eq!(s.load().0[0].1, [said("one"), said("three")]);
+        std::fs::remove_dir_all(s.0).unwrap();
+    }
+
+    #[test]
+    fn one_bad_record_does_not_take_the_rest() {
+        let s = store();
+        let good = record(1);
+        s.save(&good).unwrap();
+        let half = record(2);
+        s.save(&half).unwrap();
+        std::fs::write(
+            s.folder_of(&half.session.id).join("session.json"),
+            "{\"version\":1,",
+        )
+        .unwrap();
+        s.save(&Record {
+            version: 99,
+            ..record(3)
+        })
+        .unwrap();
+        std::fs::create_dir(s.0.join("empty")).unwrap();
+        let (found, problems) = s.load();
+        assert_eq!(found, [(good, vec![])]);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("version 99")));
+        // Left alone, so that a newer hub still finds them.
+        assert!(s.folder_of(&half.session.id).is_dir());
+        std::fs::remove_dir_all(s.0).unwrap();
+    }
+}
