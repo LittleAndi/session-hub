@@ -2,12 +2,13 @@
 //!
 //! Everything here runs on the window's own thread. What comes from the hub on other threads is handed over to it
 //! with `later`.
+use crate::needs::Questions;
 use crate::rows::Conversation;
-use crate::{App, Light, SessionRow, link};
+use crate::{App, Light, NeedView, SessionRow, link, needs};
 use hub::client::Event;
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Role, Session, State, Update};
-use hub_core::wire::{Outcome, Request};
+use hub_core::wire::{Answer, Outcome, Request};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -33,6 +34,8 @@ pub struct Window {
     /// Orchestrators whose sessions are hidden in the list.
     folded: HashSet<String>,
     list: Rc<VecModel<SessionRow>>,
+    /// What the person has picked in questions that aren't answered yet, by the need's id.
+    questions: HashMap<String, Questions>,
 }
 
 struct Entry {
@@ -56,12 +59,18 @@ impl Window {
             drafts: HashMap::new(),
             folded: HashSet::new(),
             list,
+            questions: HashMap::new(),
         };
         WINDOW.set(Some(window));
         app.on_choose(|id| with(|w| w.choose(&id)));
         app.on_fold(|id| with(|w| w.fold(&id)));
         app.on_send(|text| with(|w| w.send(&text)));
         app.on_interrupt(|| with(Window::interrupt));
+        app.on_allow(|| with(|w| w.answer(|_| Some(Answer::Allow))));
+        app.on_refuse(|| with(|w| w.answer(|_| Some(Answer::Refuse))));
+        app.on_submit(|| with(|w| w.answer(needs::answer)));
+        app.on_pick(|q, o| with(|w| w.fill_in(|all| needs::pick(all, q as usize, o as usize))));
+        app.on_write(|q, text| with(|w| w.fill_in(|all| needs::write(all, q as usize, &text))));
         app.on_toggle(|row| {
             // The list asks for rows meanwhile, but never for the window.
             with(|w| w.shown().toggle(row as usize));
@@ -116,6 +125,11 @@ impl Window {
                 let id = session.id.clone();
                 let Some(at) = self.find(&id) else { return };
                 let working = session.state == State::Working;
+                for old in &self.entries[at].session.needs {
+                    if !session.needs.contains(old) {
+                        self.questions.remove(&old.id);
+                    }
+                }
                 self.entries[at].session = session;
                 self.entries[at].conversation.set_working(working);
                 self.show_list();
@@ -179,7 +193,7 @@ impl Window {
     }
 
     /// What stands above the conversation.
-    fn show_session(&self) {
+    fn show_session(&mut self) {
         let Some(at) = self.find(&self.selected) else {
             return;
         };
@@ -189,6 +203,59 @@ impl Window {
         app.set_about(about(s).into());
         app.set_busy(matches!(s.state, State::Working | State::Waiting));
         app.set_in_terminal(s.state == State::Terminal);
+        self.show_need();
+    }
+
+    /// The first thing that the session asks. The next one comes when that is answered.
+    fn show_need(&mut self) {
+        let app = self.app.unwrap();
+        let asked = self
+            .find(&self.selected)
+            .map(|at| &self.entries[at].session);
+        let first = asked.and_then(|s| Some((s, s.needs.first()?)));
+        let Some((session, need)) = first else {
+            app.set_need(NeedView::default());
+            return;
+        };
+        let new = || needs::questions(need);
+        let questions = self.questions.entry(need.id.clone()).or_insert_with(new);
+        app.set_need(needs::view(
+            session,
+            need,
+            questions,
+            session.needs.len() - 1,
+        ));
+    }
+
+    fn fill_in(&mut self, change: impl FnOnce(&Questions)) {
+        let app = self.app.unwrap();
+        if let Some(q) = self.questions.get(app.get_need().id.as_str()) {
+            change(q);
+            let ready = needs::answer(q).is_some();
+            let need = app.get_need();
+            if need.ready != ready {
+                app.set_need(NeedView { ready, ..need });
+            }
+        }
+    }
+
+    fn answer(&mut self, answer: impl FnOnce(&Questions) -> Option<Answer>) {
+        let need: String = self.app.unwrap().get_need().id.into();
+        let Some(answer) = self.questions.get(&need).and_then(answer) else {
+            return;
+        };
+        let session = self.selected.clone();
+        let request = Request::Answer {
+            session,
+            need: need.clone(),
+            answer,
+        };
+        self.request(request, move |w, outcome| {
+            if outcome.is_ok() {
+                w.questions.remove(&need);
+            }
+            w.done(outcome);
+        });
     }
 
     fn fold(&mut self, id: &str) {

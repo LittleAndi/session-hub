@@ -8,6 +8,7 @@ mod color;
 mod feed;
 mod link;
 mod markdown;
+mod needs;
 mod rows;
 mod samples;
 mod window;

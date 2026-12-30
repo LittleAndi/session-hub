@@ -44,7 +44,7 @@ component Styled inherits StyledText {
     min-width: 0px;
 }
 
-component Mono inherits Rectangle {
+export component Mono inherits Rectangle {
     in property <string> text;
     in property <color> ink: Look.text;
     in property <TextWrap> wrap: word-wrap;

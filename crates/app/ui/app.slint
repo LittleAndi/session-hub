@@ -1,8 +1,9 @@
 import { TextEdit, Button } from "std-widgets.slint";
 import { Look } from "look.slint";
 import { Conversation, RowView, RowKind, Tone, Cell, TableRow, Line } from "conversation.slint";
+import { NeedCard, NeedView, Question, Choice } from "needs.slint";
 import { SessionList, SessionRow, Light } from "list.slint";
-export { Look, RowView, RowKind, Tone, Cell, TableRow, Line, SessionRow, Light }
+export { Look, RowView, RowKind, Tone, Cell, TableRow, Line, SessionRow, Light, NeedView, Question, Choice }
 
 // The layout is in docs/decisions.md. The plan's place to the right of the conversation is still empty.
 export component App inherits Window {
@@ -29,6 +30,14 @@ export component App inherits Window {
     callback text-to-copy(int, bool) -> string;
     public function show-end() { conversation.show-end(); }
     public function grew() { conversation.grew(); }
+
+    // What the session that is shown asks, when `need.id` isn't empty.
+    in property <NeedView> need;
+    callback allow();
+    callback refuse();
+    callback submit();
+    callback pick(question: int, option: int);
+    callback write(question: int, text: string);
 
     // The message box.
     in-out property <string> draft;
@@ -108,6 +117,20 @@ export component App inherits Window {
                         toggle(i) => { root.toggle(i); }
                         link(url) => { root.link(url); }
                         text-to-copy(i, whole) => { root.text-to-copy(i, whole) }
+                    }
+                    if root.need.id != "": HorizontalLayout {
+                        vertical-stretch: 0;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 8px;
+                        NeedCard {
+                            need: root.need;
+                            allow => { root.allow(); }
+                            refuse => { root.refuse(); }
+                            submit => { root.submit(); }
+                            pick(q, o) => { root.pick(q, o); }
+                            write(q, text) => { root.write(q, text); }
+                        }
                     }
                     if root.problem != "": HorizontalLayout {
                         padding-left: 20px;
