@@ -1,0 +1,50 @@
+# How it fits together
+
+This is the target. Today's code has the pieces listed in the README, not the whole.
+
+```
+window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  claude -p  (one per session)
+                                       ^                                          |
+                                       +------------ the hub's MCP tools <--------+
+```
+
+**The hub** is a background process that starts Claude Code sessions, keeps their records and conversations, and passes messages between them. It is the only one that writes them.
+
+**The window** shows what the hub has and sends what the person does. It holds nothing that matters, so closing it stops nothing.
+
+**A session** is an ordinary Claude Code session run with `claude -p`. Its conversation can be opened in a terminal with `claude --resume` and brought back.
+
+**The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own.
+
+Both processes are the same program, so there is one file to build and install.
+
+## What the trial taught us
+
+These cost time to find. Keep them in mind when writing the real version.
+
+**Starting Claude Code**
+- Remove `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the environment, or the session is billed to the key instead of the subscription.
+- Never pass `--bare`: it ignores the subscription's sign-in.
+- Pass the role's instructions and the MCP settings as files. `claude.cmd` can't take line breaks in an argument, and a token on the command line is visible to other programs.
+- Use `--resume` only when a transcript exists, otherwise `--session-id`.
+- Permission requests and questions arrive as `can_use_tool` control requests when `--permission-prompt-tool stdio` is set.
+
+**Windows**
+- Each copy of a socket keeps its own read timeout. Clear it on the copy that reads, or the hub goes deaf after a few seconds.
+- A job object with "kill on close" ends the sessions when the hub ends, however it ends.
+- Start processes without a console window, and the hub detached from the window.
+
+**Two writers**
+- Two processes must never write one conversation. Wait for the old one to end before resuming or opening a terminal, and hold a lock file so that only one hub runs.
+
+**Losing things**
+- The window keeps the text until the hub has confirmed it.
+- A restart cuts off open tool calls and prompts. The hub has to tell the session so and have it continue. That message must say that it is automated and not the person's answer.
+- Messages the hub passes between sessions start with `[hub]` and are never the person's words or approval.
+
+**Memory**
+- The sessions are the heavy part: two used up to 691 MB together on Windows, the window 66 MB. Idle sessions should be ended and resumed at the next message.
+
+**Slint**
+- Its text element has no headings or tables, so `markdown.rs` cuts the text into blocks and the window draws each one.
+- Text can only be selected within one block.

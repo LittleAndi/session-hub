@@ -1,0 +1,18 @@
+[package]
+name = "session-hub"
+description = "The program: the Slint window."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hub-core.workspace = true
+pulldown-cmark.workspace = true
+slint.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
