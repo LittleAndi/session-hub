@@ -1,0 +1,25 @@
+import { VerticalBox } from "std-widgets.slint";
+
+// A placeholder. The layout is in docs/decisions.md.
+export component App inherits Window {
+    in property <string> version;
+    in property <string> claude;
+
+    title: "Session hub";
+    preferred-width: 640px;
+    preferred-height: 360px;
+
+    VerticalBox {
+        alignment: center;
+        Text {
+            text: "Session hub " + root.version;
+            font-size: 22px;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.claude;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+}
