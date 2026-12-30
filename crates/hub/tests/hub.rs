@@ -4,8 +4,8 @@ mod common;
 use common::{Folder, STAND_IN};
 use hub::hub::{Config, Hub, StartError};
 use hub_core::conversation::{Item, Kind};
-use hub_core::session::{Role, State, Update};
-use hub_core::wire::{NewSession, Request};
+use hub_core::session::{Need, Role, State, Update};
+use hub_core::wire::{Answer, NewSession, Request};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -68,7 +68,7 @@ struct Window {
     items: Vec<Item>,
     live: String,
     state: State,
-    needs: usize,
+    needs: Vec<Need>,
 }
 
 impl Window {
@@ -78,7 +78,7 @@ impl Window {
             items: vec![],
             live: String::new(),
             state: State::Stopped,
-            needs: 0,
+            needs: vec![],
         }
     }
 
@@ -91,11 +91,11 @@ impl Window {
                     items,
                     live,
                 } => {
-                    (self.state, self.needs) = (session.state, session.needs.len());
+                    (self.state, self.needs) = (session.state, session.needs);
                     (self.items, self.live) = (items, live);
                 }
                 Update::Changed { session } => {
-                    (self.state, self.needs) = (session.state, session.needs.len());
+                    (self.state, self.needs) = (session.state, session.needs);
                 }
                 Update::Items { items, .. } => {
                     self.items.extend(items);
@@ -208,11 +208,131 @@ fn an_interrupt_withdraws_what_was_asked() {
     let mut window = Window::on(&hub);
     let id = create(&hub, session_in(&folder)).unwrap();
     send(&hub, &id, "permission").unwrap();
-    window.until("asked", |w| w.state == State::Waiting && w.needs == 1);
+    window.until("asked", |w| w.state == State::Waiting && w.needs.len() == 1);
     hub.ask(Request::Interrupt { session: id }).unwrap();
     window.until("interrupted", |w| w.state == State::Idle);
-    assert_eq!(window.needs, 0);
+    assert!(window.needs.is_empty());
     assert_eq!(*window.last(), Item::new(Kind::Note, "", "Interrupted"));
+    quit(&hub);
+}
+
+/// Send this, wait for what it asks, and answer it.
+fn answer(hub: &Hub, window: &mut Window, session: &str, text: &str, answer: Answer) {
+    send(hub, session, text).unwrap();
+    window.until("asked", |w| w.state == State::Waiting && w.needs.len() == 1);
+    let request = Request::Answer {
+        session: session.into(),
+        need: window.needs[0].id.clone(),
+        answer,
+    };
+    hub.ask(request.clone()).unwrap();
+    // Two windows can answer the same thing. The first one counts.
+    assert!(hub.ask(request).unwrap_err().contains("already"));
+    window.until("answered", |w| w.state == State::Idle);
+    assert!(window.needs.is_empty());
+}
+
+#[test]
+fn permissions_and_questions_get_their_answers() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let has = |w: &Window, kind, text: &str| w.items.contains(&Item::new(kind, "", text));
+
+    answer(&hub, &mut window, &id, "permission", Answer::Allow);
+    assert!(has(&window, Kind::Note, "You allowed Bash"));
+    assert!(has(&window, Kind::Assistant, "The file is there."));
+
+    answer(&hub, &mut window, &id, "permission", Answer::Refuse);
+    assert!(has(&window, Kind::Note, "You refused Bash"));
+    assert!(has(&window, Kind::Assistant, "Then I'll leave it."));
+
+    let chosen = [("Which color?", "Rött"), ("Which sizes?", "Small, Large")];
+    let chosen = chosen.map(|(q, a)| (q.to_string(), a.to_string()));
+    answer(
+        &hub,
+        &mut window,
+        &id,
+        "question",
+        Answer::Choose(chosen.into()),
+    );
+    assert!(has(
+        &window,
+        Kind::User,
+        "Which color?\nRött\n\nWhich sizes?\nSmall, Large"
+    ));
+    let told = window.last().text.clone();
+    assert!(told.contains("\"Which sizes?\"=\"Small, Large\""), "{told}");
+
+    answer(&hub, &mut window, &id, "question", Answer::Refuse);
+    assert!(has(&window, Kind::Assistant, "I'll decide myself then."));
+    quit(&hub);
+}
+
+#[test]
+fn an_answer_has_to_fit() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    for (text, wrong) in [
+        ("question", Answer::Allow),
+        ("question", Answer::Choose([].into())),
+        (
+            "permission",
+            Answer::Choose([("a".into(), "b".into())].into()),
+        ),
+    ] {
+        send(&hub, &id, text).unwrap();
+        window.until("asked", |w| w.needs.len() == 1);
+        let need = window.needs[0].id.clone();
+        let session = id.clone();
+        let request = |answer| Request::Answer {
+            session,
+            need,
+            answer,
+        };
+        assert!(hub.ask(request(wrong)).unwrap_err().contains("doesn't fit"));
+        // It is still there to answer.
+        hub.ask(Request::Interrupt {
+            session: id.clone(),
+        })
+        .unwrap();
+        window.until("interrupted", |w| {
+            w.needs.is_empty() && w.state == State::Idle
+        });
+    }
+    quit(&hub);
+}
+
+/// `HUB_WAIT_S=3600 cargo test -p hub --test hub -- --ignored an_answer_can_take_long`
+#[test]
+#[ignore = "takes as long as HUB_WAIT_S says"]
+fn an_answer_can_take_long() {
+    let Some(wait) = std::env::var("HUB_WAIT_S")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    else {
+        return;
+    };
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "permission").unwrap();
+    window.until("asked", |w| w.needs.len() == 1);
+    std::thread::sleep(Duration::from_secs(wait));
+    let need = window.needs[0].id.clone();
+    let session = id.clone();
+    let answer = Answer::Allow;
+    hub.ask(Request::Answer {
+        session,
+        need,
+        answer,
+    })
+    .unwrap();
+    window.until_said("The file is there.");
     quit(&hub);
 }
 

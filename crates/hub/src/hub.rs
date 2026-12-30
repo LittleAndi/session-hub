@@ -10,7 +10,7 @@ use hub_core::claude::{claude_path, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
 use hub_core::session::{Need, Role, Session, State, Update};
 pub use hub_core::wire::NewSession;
-use hub_core::wire::{Outcome, Request};
+use hub_core::wire::{Answer as Chosen, Outcome, Request};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::path::PathBuf;
@@ -188,6 +188,14 @@ impl Inner {
             Request::Send { session, text } => {
                 let at = self.find(&session)?;
                 self.send(at, &text)?;
+            }
+            Request::Answer {
+                session,
+                need,
+                answer,
+            } => {
+                let at = self.find(&session)?;
+                self.answer(at, &need, &answer)?;
             }
             Request::Interrupt { session } => {
                 let at = self.find(&session)?;
@@ -494,6 +502,54 @@ impl Inner {
         });
         r.record.session.state = State::Waiting;
         self.changed(at);
+    }
+
+    fn answer(&mut self, at: usize, need: &str, answer: &Chosen) -> Answer<()> {
+        let r = &mut self.sessions[at];
+        let needs = &mut r.record.session.needs;
+        let place = needs.iter().position(|n| n.id == need);
+        let place = place.ok_or("This has been answered or withdrawn already.")?;
+        let need = &needs[place];
+        let fits = match answer {
+            Chosen::Allow => !need.is_question(),
+            Chosen::Choose(answers) => need.is_question() && !answers.is_empty(),
+            Chosen::Refuse => true,
+        };
+        if !fits {
+            return Err("The answer doesn't fit what was asked.".into());
+        }
+        let need = needs.remove(place);
+        if needs.is_empty() {
+            r.record.session.state = State::Working;
+        }
+        let mut input = need.input.clone();
+        let (response, item) = match answer {
+            Chosen::Allow => (
+                json!({"behavior":"allow","updatedInput":input}),
+                Item::new(Kind::Note, "", format!("You allowed {}", need.tool)),
+            ),
+            Chosen::Choose(answers) => {
+                input["answers"] = json!(answers);
+                let said: Vec<_> = answers.iter().map(|(q, a)| format!("{q}\n{a}")).collect();
+                (
+                    json!({"behavior":"allow","updatedInput":input}),
+                    Item::new(Kind::User, "", said.join("\n\n")),
+                )
+            }
+            Chosen::Refuse if need.is_question() => (
+                json!({"behavior":"deny","message":"The person chose not to answer. Go on without it, or ask in another way."}),
+                Item::new(Kind::Note, "", "You didn't answer the question"),
+            ),
+            Chosen::Refuse => (
+                json!({"behavior":"deny","message":"The person refused this."}),
+                Item::new(Kind::Note, "", format!("You refused {}", need.tool)),
+            ),
+        };
+        r.write(&json!({"type":"control_response","response":
+            {"subtype":"success","request_id":need.id,"response":response}}));
+        self.changed(at);
+        self.add(at, vec![item]);
+        Ok(())
     }
 
     fn turn_ended(&mut self, at: usize, v: &Value) {

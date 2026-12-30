@@ -4,6 +4,7 @@
 //! every change after that. Each request gets a reply with its number.
 use crate::session::{Role, Update};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// How to reach the running hub. A program needs to read the person's own files to know it.
@@ -35,6 +36,12 @@ pub enum Request {
     Create(NewSession),
     /// The reply means that the hub has the text, and shows it in the conversation.
     Send { session: String, text: String },
+    /// Answer something in a session's `needs`.
+    Answer {
+        session: String,
+        need: String,
+        answer: Answer,
+    },
     /// Stop what a session is doing, but keep it running.
     Interrupt { session: String },
     /// End a session's process. The next message starts it again.
@@ -43,6 +50,18 @@ pub enum Request {
     Ping,
     /// End every session and the hub.
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Answer {
+    /// This once.
+    Allow,
+    /// Also for a question that the person doesn't want to answer.
+    Refuse,
+    /// The question's own text, and what was picked or written. Several choices are joined with a comma, which is
+    /// how Claude Code wants them.
+    Choose(BTreeMap<String, String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +94,11 @@ mod tests {
             Request::Send {
                 session: "s".into(),
                 text: "två\nrader".into(),
+            },
+            Request::Answer {
+                session: "s".into(),
+                need: "n".into(),
+                answer: Answer::Choose([("Which?".into(), "A, B".into())].into()),
             },
             Request::Create(NewSession {
                 name: "n".into(),
