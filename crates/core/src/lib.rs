@@ -3,5 +3,6 @@ pub mod claude;
 pub mod commands;
 pub mod conversation;
 pub mod paths;
+pub mod plan;
 pub mod session;
 pub mod wire;

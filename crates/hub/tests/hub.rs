@@ -1297,3 +1297,99 @@ fn an_orchestrator_is_put_away_and_comes_back() {
     assert!(!session(&hub, "Beställningar").put_away);
     quit(&hub);
 }
+
+#[test]
+fn a_plan_waits_for_the_persons_go() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let items = json!([
+        {"repo":"shop","id":12,"title":"Gift cards","start":"now"},
+        {"repo":"stock","id":12,"title":"Queue","start":"later","after":["shop#12"]},
+        {"repo":"stock","id":13,"title":"Later","start":"hold","question":1}]);
+    let plan = json!({"title":"3.2","items":items,"questions":["Which one first?"]});
+    let approved = json!({"title":"3.2","items":items});
+    let delivery = |item: &str| json!({"name":item.replace('#', "-"),"role":"delivery","brief":"hello","item":item});
+    let answered = |window: &mut Window, text: &str| {
+        window.until(text, |w| {
+            w.state == State::Idle && w.last().text.contains(text)
+        });
+    };
+    send(&hub, &id, &call("plan", plan)).unwrap();
+    answered(&mut window, "The person sees the plan");
+    send(&hub, &id, &call("start_session", delivery("shop#12"))).unwrap();
+    answered(&mut window, "No delivery can start before that");
+
+    // It survives a restart.
+    quit(&hub);
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let now = || session(&hub, "Beställningar").plan.unwrap();
+    assert_eq!(now().gate.unwrap().questions, ["Which one first?"]);
+
+    let go = |answers: &[&str]| {
+        let answers = answers.iter().map(|a| a.to_string()).collect();
+        let session = id.clone();
+        hub.ask(Request::Go { session, answers })
+    };
+    assert!(go(&[]).is_err());
+    assert!(go(&[" "]).is_err());
+    go(&["The queue"]).unwrap();
+    assert_eq!(now().gate, None);
+    answered(&mut window, "You said: Go ahead with the plan.");
+    assert!(window.last().text.contains("Which one first?\nThe queue"));
+    assert!(go(&["again"]).is_err());
+
+    let mut ask = |tool: &str, input: serde_json::Value, answer: &str| {
+        send(&hub, &id, &call(tool, input)).unwrap();
+        answered(&mut window, answer);
+    };
+    ask("start_session", delivery("other#1"), "There is no other#1");
+    // The plan that it had written down still has the question, so this is a new one.
+    let held = json!({"items":[{"repo":"stock","id":13,"title":"Later","start":"hold"},items[0]]});
+    ask("plan", held, "The plan is saved");
+    ask("start_session", delivery("stock#13"), "doesn't start");
+    ask(
+        "plan",
+        approved_without_question(&approved),
+        "The plan is saved",
+    );
+    ask("start_session", delivery("shop#12"), "Started shop-12");
+    assert_eq!(session(&hub, "shop-12").item.as_deref(), Some("shop#12"));
+    ask("plan", json!({"clear":true}), "The plan is saved");
+    assert_eq!(session(&hub, "Beställningar").plan, None);
+    quit(&hub);
+}
+
+fn approved_without_question(plan: &serde_json::Value) -> serde_json::Value {
+    let mut plan = plan.clone();
+    plan["items"][2].as_object_mut().unwrap().remove("question");
+    plan
+}
+
+#[test]
+fn an_orchestrator_cannot_approve_its_own_plan() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let items = json!([{"repo":"a","id":1,"title":"t","start":"now"}]);
+    let waiting = call("plan", json!({"items":items,"waiting_for_go":true}));
+    let going = call("plan", json!({"items":items}));
+    let said = |text: &'static str| move |w: &Window| w.items.iter().any(|i| i.text.contains(text));
+    send(&hub, &id, &start("x", "exploration", "hello")).unwrap();
+    send(&hub, &id, &waiting).unwrap();
+    window.until("waiting", said("The person sees the plan"));
+    // A session's report wakes the orchestrator, but it isn't the person who writes.
+    let report = call(
+        "report",
+        json!({"kind":"DONE","summary":"s","details":going}),
+    );
+    send(&hub, &session(&hub, "x").id, &report).unwrap();
+    window.until("refused", said("they haven't said anything yet"));
+    // The person may give their go in words, which only the orchestrator can judge.
+    send(&hub, &id, &going).unwrap();
+    window.until("saved", said("The plan is saved"));
+    quit(&hub);
+}

@@ -12,6 +12,7 @@ use crate::worktree::{Worktree, make, name_for, remove_if_merged};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::commands::{Command, commands_of};
 use hub_core::conversation::{Item, Kind, items_of};
+use hub_core::plan::{Plan, Start};
 use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State, Update};
 pub use hub_core::wire::NewSession;
 use hub_core::wire::{Answer as Chosen, Outcome, Request};
@@ -477,6 +478,10 @@ impl Inner {
                 let at = self.find(&session)?;
                 self.set_repos(at, repos)?;
             }
+            Request::Go { session, answers } => {
+                let at = self.find(&session)?;
+                self.go(at, &answers)?;
+            }
             Request::PutAway { session, away } => {
                 let at = self.find(&session)?;
                 self.put_away(at, away)?;
@@ -679,10 +684,9 @@ impl Inner {
             self.find(p)?;
         }
         let id = Uuid::new_v4().to_string();
-        let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
         let record = Record {
             version: VERSION,
-            created: since_1970.map_or(0, |d| d.as_micros() as u64),
+            created: now(),
             session: Session {
                 id: id.clone(),
                 name: name.into(),
@@ -695,6 +699,8 @@ impl Inner {
                 actual: None,
                 state: State::Stopped,
                 reported: None,
+                plan: None,
+                item: None,
                 put_away: false,
                 needs: vec![],
             },
@@ -738,6 +744,12 @@ impl Inner {
         let record = &mut self.sessions[at].record;
         record.in_turn = true;
         record.session.put_away = false;
+        let plan = record.session.plan.as_mut();
+        if let Some(gate) = plan.and_then(|p| p.gate.as_mut())
+            && kind == Kind::User
+        {
+            gate.heard = true;
+        }
         record.unanswered.push(text.into());
         self.sessions[at].waiting.push(text.into());
         self.save(at);
@@ -764,6 +776,58 @@ impl Inner {
         r.outdated = r.process.is_some();
         self.changed(at);
         Ok(())
+    }
+
+    /// The person agrees to the plan.
+    fn go(&mut self, at: usize, answers: &[String]) -> Answer<()> {
+        let plan = self.sessions[at].record.session.plan.as_ref();
+        let gate = plan.and_then(|p| p.gate.as_ref());
+        let gate = gate.ok_or("The plan doesn't wait for you any more.")?;
+        let given = answers.iter().filter(|a| !a.trim().is_empty()).count();
+        if given != gate.questions.len() || given != answers.len() {
+            return Err("Answer every question in the plan first.".into());
+        }
+        let mut text = String::from("Go ahead with the plan.");
+        for (question, answer) in gate.questions.iter().zip(answers) {
+            text += &format!("\n\n{question}\n{}", answer.trim());
+        }
+        self.send(at, Kind::User, &text)?;
+        if let Some(plan) = &mut self.sessions[at].record.session.plan {
+            plan.gate = None;
+        }
+        self.changed(at);
+        Ok(())
+    }
+
+    /// An orchestrator sets, changes or clears its plan.
+    fn set_plan(&mut self, me: usize, input: &Value) -> Answer<String> {
+        let mut new = match input["clear"] == true {
+            true => None,
+            false => Some(Plan::read(input)?),
+        };
+        let old = self.sessions[me].record.session.plan.as_ref();
+        let unheard = old.and_then(|p| p.gate.clone()).filter(|g| !g.heard);
+        let gate = new.as_mut().and_then(|p| p.gate.as_mut());
+        let waits = gate.is_some();
+        match (gate, unheard) {
+            (Some(gate), old) => gate.since = old.map_or_else(now, |o| o.since),
+            // Otherwise it could approve its own plan.
+            (None, Some(_)) => {
+                return Err("The plan waits for the person's go, and they haven't said anything yet. Until then \
+                            keep waiting_for_go set."
+                    .into());
+            }
+            (None, None) => {}
+        }
+        self.sessions[me].record.session.plan = new;
+        self.changed(me);
+        Ok(if waits {
+            "The person sees the plan. Deliveries can't start before their go, so end your turn. Their answer \
+             arrives as a message."
+        } else {
+            "The plan is saved."
+        }
+        .into())
     }
 
     fn put_away(&mut self, at: usize, away: bool) -> Answer<()> {
@@ -1161,6 +1225,7 @@ impl Inner {
                 };
                 self.start_child(me, role, &call.input)
             }
+            (Role::Orchestrator, "plan") => self.set_plan(me, &call.input),
             (Role::Orchestrator, "list_sessions") => Ok(self.list_children(me)),
             (Role::Orchestrator, "read_session") => {
                 let at = self.child(me, arg("name"))?;
@@ -1204,6 +1269,29 @@ impl Inner {
             ));
         }
         let mine = self.sessions[me].record.session.clone();
+        let item = Some(arg("item")).filter(|i| !i.is_empty());
+        if let Some(plan) = &mine.plan {
+            if plan.gate.is_some() && role == Role::Delivery {
+                return Err(
+                    "The plan waits for the person's go. No delivery can start before that.".into(),
+                );
+            }
+            let found = item.map(|i| (i, plan.item(i)));
+            if let Some((key, None)) = found {
+                return Err(format!(
+                    "There is no {key} in the plan. Write it as repo#id."
+                ));
+            }
+            if let Some((key, Some(i))) = found
+                && matches!(i.start, Start::Hold | Start::Skip)
+            {
+                return Err(format!(
+                    "The plan says that {key} doesn't start. Change the plan first."
+                ));
+            }
+        } else if item.is_some() {
+            return Err("You have no plan. Set one with the plan tool, or leave item out.".into());
+        }
         let folder = match folder {
             "" => mine.folder.clone(),
             f if PathBuf::from(f).is_absolute() => f.into(),
@@ -1241,6 +1329,7 @@ impl Inner {
             brief: brief.into(),
         })?;
         let at = self.find(&id)?;
+        self.sessions[at].record.session.item = item.map(Into::into);
         let text = self.brief_for(at);
         self.send(at, Kind::Report, &text)?;
         self.fill_slots();
@@ -1267,10 +1356,12 @@ impl Inner {
                     .last()
                     .map(|l| format!("{}: {}", l.kind, l.summary));
                 json!({"name":r.session.name,"role":r.session.role,"state":r.session.state,
-                    "folder":r.session.folder,"last_report":last})
+                    "folder":r.session.folder,"item":r.session.item,"last_report":last})
             })
             .collect();
-        serde_json::to_string_pretty(&list).unwrap_or_default()
+        // The plan too, since the orchestrator may have forgotten it in a long conversation.
+        let all = json!({"sessions":list,"plan":self.sessions[me].record.session.plan});
+        serde_json::to_string_pretty(&all).unwrap_or_default()
     }
 
     fn report(&mut self, me: usize, kind: &str, summary: &str, details: &str) -> Answer<String> {
@@ -1280,7 +1371,6 @@ impl Inner {
         if summary.is_empty() {
             return Err("Give a summary of one sentence.".into());
         }
-        let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
         // It becomes part of a heading.
         let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
         let record = &mut self.sessions[me].record;
@@ -1292,7 +1382,7 @@ impl Inner {
             kind: kind.into(),
             summary,
             details: details.into(),
-            at: since_1970.map_or(0, |d| d.as_secs()),
+            at: now() / 1_000_000,
             delivered: false,
         });
         // Kept before it is sent, so that it isn't lost if that fails.
@@ -1478,6 +1568,12 @@ impl Run {
     fn say(&self, text: &str) {
         self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
     }
+}
+
+/// Microseconds since 1970.
+fn now() -> u64 {
+    let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+    since_1970.map_or(0, |d| d.as_micros() as u64)
 }
 
 /// Whether a folder is `outer` or somewhere in it, however the two are written.

@@ -202,6 +202,8 @@ mod tests {
                 actual: None,
                 state: State::Working,
                 reported: None,
+                plan: None,
+                item: None,
                 put_away: false,
                 needs: vec![],
             },

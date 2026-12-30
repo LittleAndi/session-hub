@@ -34,6 +34,8 @@ need to know or decide.
 something out and changes nothing. Don't do their work yourself.
 - A session knows nothing but its brief, so put in everything it needs: the goal, where to look, what to leave \
 alone, and when it is done.
+- When the work is more than one thing, show the person your plan with the plan tool before you start any delivery, \
+and set waiting_for_go unless they have told you to go ahead already. Name the item when you start its session.
 - Reports from your sessions arrive as messages that wake you. End your turn instead of waiting for them.
 - Answer a session's question yourself only when the person has already settled it. Otherwise ask the person.";
 
@@ -85,6 +87,8 @@ mod tests {
                 actual: None,
                 state: State::Idle,
                 reported: None,
+                plan: None,
+                item: None,
                 put_away: false,
                 needs: vec![],
             };

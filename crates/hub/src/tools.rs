@@ -147,11 +147,12 @@ fn tools_for(role: Role) -> Value {
         tool(
             "start_session",
             "Start a session that works by itself and reports back to you. It knows nothing but its brief.",
-            &["folder", "model", "permission_mode"],
+            &["folder", "item", "model", "permission_mode"],
             json!({"name":text("A short name of letters, digits and hyphens, such as 1412-gift-cards"),
                 "role":{"type":"string","enum":["delivery","exploration"],
                     "description":"A delivery builds something. An exploration finds something out and changes nothing."},
                 "brief":text("Everything it needs to know"),
+                "item":text("The item in your plan that it works on, as repo#id"),
                 "folder":text("The full path of the repository to work in, when it isn't your own folder"),
                 "model":text("Only when the person has asked for another than usual: opus, sonnet, haiku or a full name"),
                 "permission_mode":{"type":"string","enum":["plan","manual","acceptEdits","auto"],
@@ -159,7 +160,7 @@ fn tools_for(role: Role) -> Value {
         ),
         tool(
             "list_sessions",
-            "List your sessions with what they are doing and their last report.",
+            "List your sessions with what they are doing and their last report, and your plan as it stands.",
             &[],
             json!({})
         ),
@@ -174,6 +175,30 @@ fn tools_for(role: Role) -> Value {
             "Send a message to one of your sessions. It wakes the session if it was idle or stopped.",
             &[],
             json!({"name":name(),"text":text("The message")})
+        ),
+        tool(
+            "plan",
+            "Show the person your plan: every item, in the order you want them done. Call it again with the whole \
+             plan when it changes, and with clear when it is over. Not for progress, which the person sees from the \
+             session that works on each item. While waiting_for_go is set, or there are questions, no delivery can start.",
+            &["title", "waiting_for_go", "questions", "clear", "items"],
+            json!({"title":text("Such as the milestone's name"),
+                "items":{"type":"array","items":{"type":"object","required":["repo","id","title","start"],"properties":{
+                    "repo":text("The repository's name, such as webshop"),
+                    "id":text("The number of the issue or work item, or a short name"),
+                    "title":text("What it is"),
+                    "kind":text("Bug, story, task and the like"),
+                    "start":{"type":"string","enum":["now","later","hold","skip"],
+                        "description":"now: at once, or on the person's go. later: after the items in after. hold: waits for a decision. skip: is not done."},
+                    "after":{"type":"array","items":{"type":"string"},
+                        "description":"The items that have to be finished first, as repo#id"},
+                    "proposed":{"type":"boolean","description":"The order in after is your proposal, and not agreed"},
+                    "question":{"type":"integer","description":"For hold: which of the questions it waits for, from 1"},
+                    "reason":text("Why it is held or skipped, in one line")}}},
+                "waiting_for_go":{"type":"boolean","description":"The person has to approve the plan first"},
+                "questions":{"type":"array","items":{"type":"string"},
+                    "description":"What the person has to answer along with the go"},
+                "clear":{"type":"boolean","description":"Remove the plan"}})
         ),
     ])
 }

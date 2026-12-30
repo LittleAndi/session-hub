@@ -1,6 +1,7 @@
 //! What the window needs to know about a session, apart from its conversation.
 use crate::commands::Command;
 use crate::conversation::Item;
+use crate::plan::Plan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -97,6 +98,12 @@ pub struct Session {
     /// The last thing it reported to its orchestrator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported: Option<Reported>,
+    /// An orchestrator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+    /// The key of the item in its orchestrator's plan that it works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
     /// The person is finished with this orchestrator. It is kept, and comes back if someone writes to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub put_away: bool,

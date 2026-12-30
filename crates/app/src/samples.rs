@@ -80,6 +80,8 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
         actual: None,
         state,
         reported: None,
+        plan: None,
+        item: None,
         put_away: false,
         needs: vec![],
     };

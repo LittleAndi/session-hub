@@ -55,6 +55,11 @@ pub enum Request {
         session: String,
         repos: Vec<PathBuf>,
     },
+    /// Go ahead with an orchestrator's plan, with an answer to each of its questions.
+    Go {
+        session: String,
+        answers: Vec<String>,
+    },
     /// End an orchestrator with its sessions and set it aside, or take it back.
     #[serde(rename = "put away")]
     PutAway { session: String, away: bool },
