@@ -2,7 +2,7 @@
 
 Desktop app for running several Claude Code orchestrators in parallel, each with its own delivery and exploration sessions. Built in Rust and Slint.
 
-**Status:** just started. The program opens an empty window, and the hub can run sessions but isn't connected to it yet. A trial has shown that the approach works on Windows with a Claude subscription, and the first version for real work is planned as [milestones](https://github.com/lars-nystrom-mio/session-hub/milestones) and [issues](https://github.com/lars-nystrom-mio/session-hub/issues). Until then, [session-board](https://github.com/lars-nystrom-mio/session-board) is what to use.
+**Status:** just started. The window shows and writes to the hub's sessions, but orchestrators can't be started from it yet. A trial has shown that the approach works on Windows with a Claude subscription, and the first version for real work is planned as [milestones](https://github.com/lars-nystrom-mio/session-hub/milestones) and [issues](https://github.com/lars-nystrom-mio/session-hub/issues). Until then, [session-board](https://github.com/lars-nystrom-mio/session-board) is what to use.
 
 ## Build and run on Windows
 
@@ -15,6 +15,8 @@ cargo run --release --locked
 ```
 
 The first build downloads a few hundred packages from crates.io. If the linker is missing, open Visual Studio Installer and add "Desktop development with C++".
+
+The window starts the hub, a process of its own that runs on when the window is closed. `session-hub quit` ends it. Work that was under way goes on the next time.
 
 To look at the window with made-up conversations, without Claude Code: `cargo run --release --locked -- --samples`.
 

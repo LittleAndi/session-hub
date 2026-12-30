@@ -3561,6 +3561,7 @@ dependencies = [
 name = "session-hub"
 version = "0.1.0"
 dependencies = [
+ "hub",
  "hub-core",
  "pulldown-cmark",
  "serde_json",

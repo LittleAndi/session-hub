@@ -1,67 +1,168 @@
-import { ListView, VerticalBox } from "std-widgets.slint";
+import { TextEdit, Button } from "std-widgets.slint";
 import { Look } from "look.slint";
 import { Conversation, RowView, RowKind, Tone, Cell, TableRow, Line } from "conversation.slint";
-export { Look, RowView, RowKind, Tone, Cell, TableRow, Line }
+import { SessionList, SessionRow, Light } from "list.slint";
+export { Look, RowView, RowKind, Tone, Cell, TableRow, Line, SessionRow, Light }
 
-export struct SessionRow { name: string, about: string, child: bool }
-
-// A placeholder around the conversation. The layout is in docs/decisions.md.
+// The layout is in docs/decisions.md. The plan's place to the right of the conversation is still empty.
 export component App inherits Window {
     in property <string> version;
-    in property <string> claude;
+    in property <bool> claude-missing;
+    in property <bool> connected;
+
+    // The list on the left.
     in property <[SessionRow]> sessions;
+    in property <string> selected;
+    callback choose(id: string);
+    callback fold(id: string);
+
+    // The session that is shown.
+    in property <string> name;
+    in property <string> about;
+    in property <bool> busy;
+    in property <bool> in-terminal;
+    callback interrupt();
+
     in property <[RowView]> rows;
-    in property <int> selected;
-    callback choose(int);
     callback toggle(int);
     callback link(string);
     callback text-to-copy(int, bool) -> string;
     public function show-end() { conversation.show-end(); }
     public function grew() { conversation.grew(); }
 
+    // The message box.
+    in-out property <string> draft;
+    in property <bool> sending;
+    in property <string> problem;
+    callback send(string);
+
     title: "Session hub";
     preferred-width: 1280px;
     preferred-height: 820px;
+    min-width: 640px;
+    min-height: 400px;
     background: Look.bg;
 
-    if root.sessions.length == 0: VerticalBox {
-        alignment: center;
-        Text {
-            text: "Session hub " + root.version;
-            font-size: 22px;
-            horizontal-alignment: center;
+    VerticalLayout {
+        if !root.connected: Rectangle {
+            height: 30px;
+            background: Look.card;
+            Text {
+                text: "Connecting to the hub. What you write stays here meanwhile.";
+                color: Look.warn;
+                font-size: 13px;
+            }
         }
-        Text {
-            text: root.claude;
-            wrap: word-wrap;
-            horizontal-alignment: center;
-        }
-    }
-    HorizontalLayout {
-        visible: root.sessions.length > 0;
-        Rectangle {
-            width: 260px;
-            background: Look.side;
-            ListView {
-                for s[i] in root.sessions: Rectangle {
-                    background: i == root.selected ? Look.selected : transparent;
-                    TouchArea { clicked => { root.choose(i); } }
-                    VerticalLayout {
-                        padding: 8px;
-                        padding-left: s.child ? 28px : 12px;
-                        Text { text: s.name; color: Look.text; overflow: elide; }
-                        Text { text: s.about; color: Look.dim; font-size: 11px; }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            SessionList {
+                width: 270px;
+                sessions: root.sessions;
+                selected: root.selected;
+                choose(id) => { root.choose(id); input.focus(); }
+                fold(id) => { root.fold(id); }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                if root.sessions.length == 0: VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    Text {
+                        text: "Session hub " + root.version;
+                        color: Look.text;
+                        font-size: 22px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.claude-missing ? "Claude Code was not found on PATH. Install it to start." : "No orchestrators yet.";
+                        color: root.claude-missing ? Look.warn : Look.dim;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                    }
+                }
+                VerticalLayout {
+                    visible: root.sessions.length > 0;
+                    Rectangle {
+                        height: 52px;
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 16px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text { text: root.name; color: Look.text; font-size: 15px; font-weight: 700; overflow: elide; }
+                                Text { text: root.about; color: Look.dim; font-size: 12px; overflow: elide; }
+                            }
+                            if root.busy: VerticalLayout {
+                                alignment: center;
+                                Button { text: "Interrupt"; clicked => { root.interrupt(); } }
+                            }
+                        }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Look.line; }
+                    }
+                    conversation := Conversation {
+                        vertical-stretch: 1;
+                        rows: root.rows;
+                        when-empty: "Nothing here yet.";
+                        toggle(i) => { root.toggle(i); }
+                        link(url) => { root.link(url); }
+                        text-to-copy(i, whole) => { root.text-to-copy(i, whole) }
+                    }
+                    if root.problem != "": HorizontalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 6px;
+                        Text { text: root.problem; color: Look.bad; font-size: 13px; wrap: word-wrap; }
+                    }
+                    HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        // The box can't ask for its own text's height.
+                        Rectangle {
+                            width: 0px;
+                            clip: true;
+                            measure := Text {
+                                width: input.width - 24px;
+                                text: root.draft;
+                                font-size: 14px;
+                                wrap: word-wrap;
+                            }
+                        }
+                        input := TextEdit {
+                            horizontal-stretch: 1;
+                            // Grows with the text, up to a point.
+                            height: clamp(measure.preferred-height + 36px, 58px, 260px);
+                            font-size: 14px;
+                            enabled: !root.in-terminal;
+                            text <=> root.draft;
+                            placeholder-text: root.in-terminal ? "This conversation is open in a terminal" : "Enter sends, Shift+Enter makes a new line";
+                            key-pressed(e) => {
+                                if (e.text == Key.Return && !e.modifiers.shift) {
+                                    root.send(self.text);
+                                    return accept;
+                                }
+                                if (e.text == Key.Escape && root.busy) {
+                                    root.interrupt();
+                                    return accept;
+                                }
+                                reject
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            Button {
+                                text: root.sending ? "Sending" : "Send";
+                                primary: true;
+                                enabled: !root.sending && root.draft != "" && !root.in-terminal;
+                                clicked => { root.send(root.draft); }
+                            }
+                        }
                     }
                 }
             }
-        }
-        conversation := Conversation {
-            horizontal-stretch: 1;
-            rows: root.rows;
-            when-empty: "Nothing here yet.";
-            toggle(i) => { root.toggle(i); }
-            link(url) => { root.link(url); }
-            text-to-copy(i, whole) => { root.text-to-copy(i, whole) }
         }
     }
 }

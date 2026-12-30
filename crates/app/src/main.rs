@@ -1,118 +1,136 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! The program. So far it opens a window that says whether Claude Code was found.
-//! `session-hub --samples [name]` shows made-up conversations instead, for working on the window.
+//! The program. Without arguments it is the window.
+//!
+//! - `session-hub hub` is the hub. The window starts it when none is running.
+//! - `session-hub quit` ends the hub and every session in it. Work under way goes on when a hub starts again.
+//! - `session-hub --samples [name]` shows made-up conversations, for working on the window.
 mod color;
 mod feed;
 mod link;
 mod markdown;
 mod rows;
 mod samples;
+mod window;
 mod words;
 
+use hub::client::{Client, Event, Timing, start_hub_process};
+use hub::hub::{Config, IDLE, SESSIONS, StartError};
+use hub::server::Server;
 use hub_core::claude::claude_path;
 use hub_core::conversation::{Item, Kind};
-use hub_core::session::State;
-use rows::Conversation;
-use samples::Sample;
-use slint::{ModelRc, VecModel};
-use std::cell::RefCell;
-use std::rc::Rc;
+use hub_core::paths::data_dir;
+use hub_core::session::Update;
+use std::error::Error;
+use std::sync::mpsc::channel;
 use std::time::Duration;
+use window::{Window, later};
 
 slint::include_modules!();
 
-fn main() -> Result<(), slint::PlatformError> {
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("hub") => run_hub(),
+        Some("quit") => quit_hub(),
+        Some("--samples") => show_samples(args.next()),
+        _ => show_window(),
+    }
+}
+
+fn run_hub() -> Result<(), Box<dyn Error>> {
+    let config = Config {
+        data: data_dir(),
+        claude: None,
+        claude_config: None,
+        idle: IDLE,
+        sessions: SESSIONS,
+    };
+    match Server::start(config) {
+        Ok(server) => server.wait(),
+        // Two windows may have started one each.
+        Err(StartError::AlreadyRunning) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn quit_hub() -> Result<(), Box<dyn Error>> {
+    let (tx, events) = channel();
+    let nothing_to_start = || Err(std::io::ErrorKind::NotFound.into());
+    let client = Client::new(&data_dir(), Timing::default(), nothing_to_start, move |e| {
+        let _ = tx.send(e);
+    });
+    let mut events = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(5)).ok());
+    if !events.any(|e| matches!(e, Event::Connected)) {
+        println!("No hub is running.");
+        return Ok(());
+    }
+    client.quit(drop);
+    // The sessions get a while to save their conversations.
+    let ended = events.any(|e| matches!(e, Event::Lost));
+    println!(
+        "{}",
+        if ended {
+            "The hub has ended."
+        } else {
+            "The hub is ending."
+        }
+    );
+    Ok(())
+}
+
+fn new_app() -> Result<App, slint::PlatformError> {
     let app = App::new()?;
     if !cfg!(windows) {
         app.global::<Look>().set_mono("DejaVu Sans Mono".into());
     }
     app.set_version(env!("CARGO_PKG_VERSION").into());
-    app.set_claude(match claude_path() {
-        Some(p) => format!("Claude Code: {}", p.display()).into(),
-        None => "Claude Code was not found on PATH.".into(),
-    });
-    let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--samples") {
-        show_samples(&app, args.next());
-    }
-    app.run()
+    app.set_claude_missing(claude_path().is_none());
+    Ok(app)
 }
 
-fn show_samples(app: &App, name: Option<String>) {
-    let all = Rc::new(samples::samples());
-    let rows: Vec<SessionRow> = all.iter().map(session_row).collect();
-    app.set_sessions(ModelRc::new(VecModel::from(rows)));
-    let shown = Rc::new(RefCell::new(Rc::new(Conversation::default())));
-    let writer = Rc::new(slint::Timer::default());
-    let weak = app.as_weak();
-    let choose = {
-        let shown = shown.clone();
-        move |i: i32| {
-            let (Some(app), Some(s)) = (weak.upgrade(), all.get(i as usize)) else {
-                return;
-            };
-            let c = Rc::new(Conversation::default());
-            c.replace(s.items.clone(), "");
-            c.set_working(s.session.state == State::Working);
-            app.set_selected(i);
-            app.set_rows(c.clone().into());
-            app.invoke_show_end();
-            write_slowly(&app, &writer, c.clone(), s.writing);
-            shown.replace(c);
+fn show_window() -> Result<(), Box<dyn Error>> {
+    let app = new_app()?;
+    let on_event = |e| later(|w| w.event(e));
+    let client = Client::new(&data_dir(), Timing::default(), start_hub_process, on_event);
+    Window::open(
+        &app,
+        Box::new(move |request, done| client.ask(request, done)),
+    );
+    Ok(app.run()?)
+}
+
+fn show_samples(name: Option<String>) -> Result<(), Box<dyn Error>> {
+    let app = new_app()?;
+    let nobody = |_, done: window::Done| done(Err("There is no hub behind the samples.".into()));
+    Window::open(&app, Box::new(nobody));
+    later(move |w| {
+        w.event(Event::Connected);
+        for s in samples::samples() {
+            if !s.writing.is_empty() {
+                write_slowly(s.session.id.clone(), s.writing);
+            }
+            w.event(Event::Update(Update::Whole {
+                session: s.session,
+                items: s.items,
+                live: String::new(),
+            }));
         }
-    };
-    let first = index_of(app, name.as_deref());
-    choose(first);
-    app.on_choose(choose);
-    app.on_toggle({
-        let shown = shown.clone();
-        move |row| shown.borrow().toggle(row as usize)
+        w.choose(name.as_deref().unwrap_or("checkout"));
     });
-    app.on_text_to_copy(move |row, whole| {
-        let text = shown.borrow().text_to_copy(row as usize, whole);
-        text.into()
-    });
-    app.on_link(|url| link::open(&url));
+    Ok(app.run()?)
 }
 
 /// Add the text a word at a time, as it comes from Claude Code.
-fn write_slowly(app: &App, timer: &Rc<slint::Timer>, c: Rc<Conversation>, text: &'static str) {
-    timer.stop();
-    if text.is_empty() {
-        return;
-    }
-    let weak = app.as_weak();
-    let stop = timer.clone();
-    let words = RefCell::new(text.split_inclusive(' '));
-    let each = Duration::from_millis(60);
-    timer.start(slint::TimerMode::Repeated, each, move || {
-        match words.borrow_mut().next() {
-            Some(word) => c.write(word),
-            None => {
-                c.add(vec![Item::new(Kind::Assistant, "", text)]);
-                stop.stop();
-            }
+fn write_slowly(id: String, text: &'static str) {
+    std::thread::spawn(move || {
+        let tell = |u| later(move |w| w.event(Event::Update(u)));
+        for word in text.split_inclusive(' ') {
+            std::thread::sleep(Duration::from_millis(60));
+            let (id, more) = (id.clone(), word.into());
+            tell(Update::Live { id, more });
         }
-        if let Some(app) = weak.upgrade() {
-            app.invoke_grew();
-        }
+        let items = vec![Item::new(Kind::Assistant, "", text)];
+        tell(Update::Items { id, items });
     });
-}
-
-/// The session with this name, or the first one.
-fn index_of(app: &App, name: Option<&str>) -> i32 {
-    use slint::Model;
-    let at = app
-        .get_sessions()
-        .iter()
-        .position(|s| Some(s.name.as_str()) == name);
-    at.unwrap_or(0) as i32
-}
-
-fn session_row(s: &Sample) -> SessionRow {
-    SessionRow {
-        name: s.session.name.as_str().into(),
-        about: format!("{:?}, {:?}", s.session.role, s.session.state).into(),
-        child: s.session.parent.is_some(),
-    }
 }
