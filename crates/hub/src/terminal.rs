@@ -29,7 +29,8 @@ impl InTerminal {
         };
         match tried {
             Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::NotFound => {
-                self.start(self.console())
+                // A window of Windows' own, where Windows Terminal isn't installed.
+                self.start(self.command("conhost.exe", &[], ""))
             }
             other => other,
         }
@@ -48,18 +49,6 @@ impl InTerminal {
         }
         c.arg(plain(&self.program.to_string_lossy()));
         c.args(self.args.iter().map(|a| plain(a)));
-        c
-    }
-
-    /// A console window of its own, where Windows Terminal isn't installed.
-    fn console(&self) -> Command {
-        let mut c = Command::new(&self.program);
-        c.args(&self.args);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0000_0010); // CREATE_NEW_CONSOLE
-        }
         c
     }
 

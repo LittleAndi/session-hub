@@ -112,7 +112,7 @@ impl Window {
             }
             Update::Whole { .. } => false,
             Update::Changed { session } => session.name == only,
-            Update::Account { .. } => false,
+            Update::Account { .. } | Update::Ending => false,
             Update::Items { id, .. } | Update::Live { id, .. } | Update::Commands { id, .. } => {
                 self.ids.contains(id)
             }
@@ -144,7 +144,7 @@ impl Window {
                     self.live.clear();
                 }
                 Update::Live { more, .. } => self.live += &more,
-                Update::Commands { .. } | Update::Account { .. } => {}
+                Update::Commands { .. } | Update::Account { .. } | Update::Ending => {}
             }
         }
     }
@@ -1102,6 +1102,7 @@ fn four_orchestrators_share_one_limit_without_mixing() {
                 }
             }
             Update::Live { .. } | Update::Commands { .. } | Update::Account { .. } => {}
+            Update::Ending => {}
         }
     }
     assert!(waited);

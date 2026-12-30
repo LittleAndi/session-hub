@@ -85,7 +85,9 @@ impl Window {
                     self.live.clear();
                 }
                 Event::Update(Update::Live { more, .. }) => self.live += more,
-                Event::Update(Update::Commands { .. } | Update::Account { .. }) => {}
+                Event::Update(
+                    Update::Commands { .. } | Update::Account { .. } | Update::Ending,
+                ) => {}
             }
             if done(self, &e) {
                 return;
@@ -189,7 +191,6 @@ fn a_connection_without_the_token_is_refused() {
 #[test]
 fn a_new_hub_is_found() {
     let folder = Folder::new();
-    let server = start(&folder);
     let (tx, events) = channel();
     let (asked, starts) = channel();
     let _client = Client::new(
@@ -199,14 +200,21 @@ fn a_new_hub_is_found() {
             let _ = asked.send(());
             Ok(())
         },
-        move |e| drop(tx.send(e)),
+        move |e| {
+            if !matches!(e, Event::Update(_)) {
+                drop(tx.send(e));
+            }
+        },
     );
+    starts.recv_timeout(LONG).expect("a hub is asked for");
+    let server = start(&folder);
     assert!(matches!(events.recv_timeout(LONG), Ok(Event::Connected)));
     let mut other = Window::open(&folder, Timing::default());
     other.until_connected();
     other.quit(server);
+    // The person ended it, so no window starts another. But one that somebody starts is found.
     assert!(matches!(events.recv_timeout(LONG), Ok(Event::Lost)));
-    starts.recv_timeout(LONG).expect("a hub is asked for");
+    assert!(starts.recv_timeout(Duration::from_millis(500)).is_err());
     let server = start(&folder);
     assert!(matches!(events.recv_timeout(LONG), Ok(Event::Connected)));
     let mut other = Window::open(&folder, Timing::default());

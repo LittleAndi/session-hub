@@ -160,4 +160,6 @@ pub enum Update {
     Account { account: Account },
     /// What can be written after a `/`. Not told before the session has had a process.
     Commands { id: String, all: Vec<Command> },
+    /// The hub was asked to end. Windows close too, or they would start another.
+    Ending,
 }

@@ -14,7 +14,7 @@ use hub_core::account::{Account, Window as Period};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Mode, Role, Session, Setup, State, Update};
 use hub_core::wire::{Answer, NewSession, Outcome, Request};
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ pub struct Window {
     selected: String,
     /// What the person has written but not sent, by session.
     drafts: HashMap<String, String>,
+    /// Runs out when nothing has been written for a while.
+    to_save: slint::Timer,
     /// Orchestrators whose sessions are hidden in the list, and `PUT_AWAY` for its place in the list.
     folded: HashSet<String>,
     list: Rc<VecModel<SessionRow>>,
@@ -83,7 +85,8 @@ impl Window {
             ask: Rc::new(ask),
             entries: vec![],
             selected: String::new(),
-            drafts: HashMap::new(),
+            drafts: kept.drafts.clone(),
+            to_save: slint::Timer::default(),
             folded: HashSet::from([PUT_AWAY.into()]),
             list,
             account: Account::default(),
@@ -113,7 +116,14 @@ impl Window {
                 w.request(Request::PutAway { session, away }, Window::done);
             });
         });
-        app.on_written(|_| with(Window::show_menu));
+        app.on_written(|_| {
+            with(|w| {
+                let wait = Duration::from_secs(2);
+                w.to_save
+                    .start(TimerMode::SingleShot, wait, || with(Window::save));
+                w.show_menu();
+            });
+        });
         app.on_interrupt(|| with(Window::interrupt));
         app.on_to_terminal(|| with(Window::open_in_terminal));
         app.on_from_terminal(|| with(Window::take_back));
@@ -218,6 +228,10 @@ impl Window {
                 let Some(at) = self.find(&id) else { return };
                 self.entries[at].conversation.write(&more);
                 self.grew(&id);
+            }
+            Update::Ending => {
+                // It only fails when the window is closing already.
+                let _ = slint::quit_event_loop();
             }
             Update::Account { account } => {
                 self.account = account;
@@ -477,9 +491,7 @@ impl Window {
     fn open_plan(&mut self, open: bool) {
         self.app.unwrap().set_plan_open(open);
         self.kept.plan = open;
-        if let Some(file) = &self.file {
-            self.kept.save(file);
-        }
+        self.save();
         self.show_need();
     }
 
@@ -761,6 +773,19 @@ impl Window {
         self.request(Request::FromTerminal { session }, Window::done);
     }
 
+    /// Keep what the window should know the next time it is opened.
+    pub fn save(&mut self) {
+        let Some(file) = &self.file else { return };
+        let mut drafts = self.drafts.clone();
+        if !self.selected.is_empty() {
+            let shown = self.app.unwrap().get_draft();
+            drafts.insert(self.selected.clone(), shown.into());
+        }
+        drafts.retain(|_, text| !text.trim().is_empty());
+        self.kept.drafts = drafts;
+        self.kept.save(file);
+    }
+
     /// For requests with nothing to say when they go well.
     fn done(&mut self, outcome: Outcome) {
         let problem = outcome.err().unwrap_or_default();
@@ -778,7 +803,7 @@ pub fn later(f: impl FnOnce(&mut Window) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with(f));
 }
 
-fn with<R: Default>(f: impl FnOnce(&mut Window) -> R) -> R {
+pub fn with<R: Default>(f: impl FnOnce(&mut Window) -> R) -> R {
     WINDOW
         .with_borrow_mut(|w| w.as_mut().map(f))
         .unwrap_or_default()

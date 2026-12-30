@@ -542,6 +542,7 @@ impl Inner {
             Request::Quit => {
                 self.log.note("hub is ending");
                 self.quitting = true;
+                self.tell(&Update::Ending);
                 (0..self.sessions.len()).for_each(|at| self.stop(at));
             }
         }

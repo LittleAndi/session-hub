@@ -2,7 +2,7 @@
 //! The program. Without arguments it is the window.
 //!
 //! - `session-hub hub` is the hub. The window starts it when none is running.
-//! - `session-hub quit` ends the hub and every session in it. Work under way goes on when a hub starts again.
+//! - `session-hub quit` ends the hub, every session in it and the open windows. Work under way goes on when a hub starts again.
 //! - `session-hub --samples [name]` shows made-up conversations, for working on the window.
 mod color;
 mod feed;
@@ -27,7 +27,7 @@ use hub_core::session::Update;
 use std::error::Error;
 use std::sync::mpsc::channel;
 use std::time::Duration;
-use window::{Window, later};
+use window::{Window, later, with};
 
 slint::include_modules!();
 
@@ -102,7 +102,9 @@ fn show_window() -> Result<(), Box<dyn Error>> {
         Box::new(move |request, done| client.ask(request, done)),
         Some(data_dir().join("window.json")),
     );
-    Ok(app.run()?)
+    app.run()?;
+    with(Window::save);
+    Ok(())
 }
 
 fn show_samples(name: Option<String>) -> Result<(), Box<dyn Error>> {

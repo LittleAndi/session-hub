@@ -157,9 +157,11 @@ fn stay_connected(
     on_event: &dyn Fn(Event),
 ) {
     let mut started: Option<Instant> = None;
+    // The person ended the hub, so it isn't for this window to start another.
+    let mut ended = false;
     while !lock(shared).closed {
         let Ok((socket, mut lines)) = connect(address) else {
-            if started.is_none_or(|t| t.elapsed() > TIME_TO_START) {
+            if !ended && started.is_none_or(|t| t.elapsed() > TIME_TO_START) {
                 started = Some(Instant::now());
                 // Whether it worked shows when connecting.
                 let _ = start_hub();
@@ -167,13 +169,16 @@ fn stay_connected(
             std::thread::sleep(Duration::from_millis(100));
             continue;
         };
-        started = None;
+        (started, ended) = (None, false);
         lock(shared).socket = Some(socket);
         on_event(Event::Connected);
         let mut line = vec![];
         while matches!(lines.read_until(b'\n', &mut line), Ok(1..)) {
             match serde_json::from_slice(&line) {
-                Ok(FromHub::Update(u)) => on_event(Event::Update(u)),
+                Ok(FromHub::Update(u)) => {
+                    ended |= u == Update::Ending;
+                    on_event(Event::Update(u));
+                }
                 Ok(FromHub::Reply(n, outcome)) => {
                     let asked = lock(shared).asked.remove(&n);
                     if let Some((_, done)) = asked {

@@ -1,16 +1,22 @@
 //! What the window remembers until the next time it is opened.
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Kept {
     /// The plan is shown beside the conversation.
     pub plan: bool,
+    /// Messages that are written but not sent, by session.
+    pub drafts: HashMap<String, String>,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { plan: true }
+        Kept {
+            plan: true,
+            drafts: HashMap::new(),
+        }
     }
 }
 
@@ -21,11 +27,13 @@ impl Kept {
         let v: Value = serde_json::from_slice(&text).unwrap_or_default();
         Kept {
             plan: v["plan"] != false,
+            drafts: serde_json::from_value(v["drafts"].clone()).unwrap_or_default(),
         }
     }
 
     pub fn save(&self, file: &Path) {
-        let _ = std::fs::write(file, json!({"plan":self.plan}).to_string());
+        let all = json!({"plan":self.plan,"drafts":self.drafts});
+        let _ = std::fs::write(file, all.to_string());
     }
 }
 
@@ -34,14 +42,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_was_hidden_stays_hidden() {
+    fn it_is_the_same_the_next_time() {
         let name = format!("session-hub-kept-{}", std::process::id());
         let file = std::env::temp_dir().join(name);
-        assert!(Kept::read(&file).plan);
-        Kept { plan: false }.save(&file);
-        assert!(!Kept::read(&file).plan);
+        assert_eq!(Kept::read(&file), Kept::default());
+        let kept = Kept {
+            plan: false,
+            drafts: HashMap::from([("id".into(), "half a mess".into())]),
+        };
+        kept.save(&file);
+        assert_eq!(Kept::read(&file), kept);
         std::fs::write(&file, "{").unwrap();
-        assert!(Kept::read(&file).plan);
+        assert_eq!(Kept::read(&file), Kept::default());
         std::fs::remove_file(&file).unwrap();
     }
 }

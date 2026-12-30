@@ -16,7 +16,7 @@ window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  cl
 
 **The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own. A report is saved before it is passed on, so one that can't be delivered waits for the orchestrator's next message.
 
-Both processes are the same program, so there is one file to build and install.
+Both processes are the same program, so there is one file to build and install. Windows can't replace a program that is running, so `update.cmd` runs a copy of what was built.
 
 ## Inside the hub
 
