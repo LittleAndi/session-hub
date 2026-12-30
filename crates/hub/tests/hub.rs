@@ -1495,6 +1495,9 @@ fn a_session_goes_to_a_terminal_and_comes_back() {
     assert_eq!(new, ["In a terminal", "said in a terminal"]);
     send(&hub, &session, "count").unwrap();
     window.until("answered", |w| w.state == State::Idle);
-    assert_eq!(window.items.last().unwrap().text, "You have sent 3 messages.");
+    assert_eq!(
+        window.items.last().unwrap().text,
+        "You have sent 3 messages."
+    );
     quit(&hub);
 }
