@@ -29,15 +29,29 @@ pub struct Record {
     pub reports: Vec<Report>,
 }
 
+/// What a report can be about. The delivery skills in claude-skills use the same words.
+pub const KINDS: [&str; 7] = [
+    "STARTED",
+    "QUESTION",
+    "PR",
+    "BLOCKED",
+    "IN_REVIEW",
+    "DONE",
+    "PARKED",
+];
+
 /// What a session told its orchestrator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Report {
-    /// STARTED, QUESTION, PR, BLOCKED, IN_REVIEW, DONE or PARKED.
+    /// One of `KINDS`.
     pub kind: String,
     pub summary: String,
     pub details: String,
     /// Seconds since 1970.
     pub at: u64,
+    /// Whether the orchestrator has been sent it.
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 pub struct Store(PathBuf);
@@ -165,6 +179,7 @@ mod tests {
                 summary: "It is done".into(),
                 details: "".into(),
                 at: 1,
+                delivered: true,
             }],
         }
     }

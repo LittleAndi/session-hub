@@ -5,7 +5,9 @@
 use crate::launch::Launch;
 use crate::log::Log;
 use crate::process::{Output, Process};
-use crate::store::{Record, Store, VERSION};
+use crate::roles::{MARK, instructions};
+use crate::store::{KINDS, Record, Report, Store, VERSION};
+use crate::tools::{Call, Desk, Tools, settings};
 use hub_core::claude::{claude_path, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
 use hub_core::session::{Need, Role, Session, State, Update};
@@ -56,12 +58,34 @@ type Answer<T> = Result<T, String>;
 enum Message {
     Ask(Request, Sender<Outcome>),
     Subscribe(Window),
+    /// Whose token is this?
+    Role(String, Sender<Option<Role>>),
+    /// From the session with this token.
+    Tool(String, Call, Sender<Answer<String>>),
     /// From the process with this number.
     Output(String, u64, Output),
 }
 
 /// Takes updates until it says no.
 type Window = Box<dyn FnMut(&Update) -> bool + Send>;
+
+/// Passes the sessions' tool calls to the hub's thread.
+#[derive(Clone)]
+struct ToolDesk(Sender<Message>);
+
+impl Desk for ToolDesk {
+    fn role_of(&self, token: &str) -> Option<Role> {
+        let (tx, rx) = channel();
+        let _ = self.0.send(Message::Role(token.into(), tx));
+        rx.recv().ok().flatten()
+    }
+
+    fn call(&self, token: &str, call: Call) -> Answer<String> {
+        let (tx, rx) = channel();
+        let _ = self.0.send(Message::Tool(token.into(), call, tx));
+        rx.recv().unwrap_or(Err("The hub has stopped.".into()))
+    }
+}
 
 /// A running hub.
 pub struct Hub {
@@ -78,6 +102,8 @@ impl Hub {
             std::fs::TryLockError::Error(e) => StartError::Io(e),
         })?;
         let (queue, messages) = channel();
+        let tools = Tools::listen().map_err(StartError::Io)?;
+        tools.serve(&ToolDesk(queue.clone()));
         let mut inner = Inner {
             log: Log::open(&config.data),
             store: Store::new(&config.data),
@@ -87,6 +113,7 @@ impl Hub {
             windows: vec![],
             processes: 0,
             quitting: false,
+            tools,
             lock,
         };
         inner.log.note("hub started");
@@ -129,11 +156,14 @@ struct Inner {
     /// How many processes have been started, to tell them apart.
     processes: u64,
     quitting: bool,
+    tools: Tools,
     lock: File,
 }
 
 struct Run {
     record: Record,
+    /// Says who is calling when the session uses the hub's tools. A new one each time the hub starts.
+    token: String,
     items: Vec<Item>,
     /// What Claude is writing. It becomes an item when it is whole.
     live: String,
@@ -169,6 +199,16 @@ impl Inner {
                     self.windows.push(window);
                 }
             }
+            Message::Role(token, reply) => {
+                let at = self.with_token(&token);
+                let _ = reply.send(at.map(|at| self.sessions[at].record.session.role));
+            }
+            Message::Tool(token, call, reply) => {
+                let me = self
+                    .with_token(&token)
+                    .ok_or("There is no such session.".into());
+                let _ = reply.send(me.and_then(|me| self.tool(me, &call)));
+            }
             Message::Output(id, number, output) => {
                 if let Ok(at) = self.find(&id)
                     && self.sessions[at].number == number
@@ -187,7 +227,8 @@ impl Inner {
             Request::Create(new) => return self.create(new).map(Some),
             Request::Send { session, text } => {
                 let at = self.find(&session)?;
-                self.send(at, &text)?;
+                self.send(at, Kind::User, &text)?;
+                self.pass_on_reports(at);
             }
             Request::Answer {
                 session,
@@ -321,7 +362,8 @@ impl Inner {
         Ok(id)
     }
 
-    fn send(&mut self, at: usize, text: &str) -> Answer<()> {
+    /// From the person, or passed on by the hub when `kind` is a report.
+    fn send(&mut self, at: usize, kind: Kind, text: &str) -> Answer<()> {
         if self.quitting {
             return Err("The hub is ending.".into());
         }
@@ -338,7 +380,7 @@ impl Inner {
             self.launch(at)?;
             self.sessions[at].say(text);
         }
-        self.add(at, vec![Item::new(Kind::User, "", text)]);
+        self.add(at, vec![Item::new(kind, "", text)]);
         if self.sessions[at].record.session.needs.is_empty() {
             self.set_state(at, State::Working);
         }
@@ -374,16 +416,20 @@ impl Inner {
         if r.process.is_some() {
             return Ok(());
         }
+        if r.record.session.state == State::Terminal {
+            return Err("The session is open in a terminal.".into());
+        }
         if !r.record.folder.is_dir() {
             return Err(format!("The folder {} is gone.", r.record.folder.display()));
         }
         let claude = self.config.claude.clone().or_else(claude_path);
         let claude = claude.ok_or("Claude Code was not found on PATH.")?;
         let id = r.record.session.id.clone();
+        let settings = settings(self.tools.port, &r.token);
         let own = self.store.folder_of(&id);
         let (role_file, mcp_file) = (own.join("role.txt"), own.join("mcp.json"));
-        std::fs::write(&role_file, role_text(r.record.session.role))
-            .and_then(|()| std::fs::write(&mcp_file, r#"{"mcpServers":{}}"#))
+        std::fs::write(&role_file, instructions(r.record.session.role))
+            .and_then(|()| std::fs::write(&mcp_file, settings.to_string()))
             .map_err(|e| format!("The session's files could not be written: {e}"))?;
 
         let config = self.config.claude_config.as_ref();
@@ -459,7 +505,10 @@ impl Inner {
     fn line(&mut self, at: usize, v: &Value) {
         match v["type"].as_str().unwrap_or("") {
             // Every turn begins with one, also a turn that Claude Code starts itself.
-            "system" if v["subtype"] == "init" => self.set_state(at, State::Working),
+            "system" if v["subtype"] == "init" => {
+                self.check_tools(at, v);
+                self.set_state(at, State::Working);
+            }
             "stream_event" if v["parent_tool_use_id"].is_null() => {
                 if let Some(more) = v["event"]["delta"]["text"].as_str() {
                     let r = &mut self.sessions[at];
@@ -552,6 +601,191 @@ impl Inner {
         Ok(())
     }
 
+    /// Without the hub's tools a session works on alone, and nobody would know why.
+    fn check_tools(&mut self, at: usize, init: &Value) {
+        let mut servers = init["mcp_servers"].as_array().into_iter().flatten();
+        let connected = servers.any(|s| s["name"] == "hub" && s["status"] == "connected");
+        let title = "The hub's tools are missing";
+        // Every turn begins with this line, so it is only said once in a row.
+        let told = |i: &Item| i.kind == Kind::Error && i.title == title;
+        if !connected && !self.sessions[at].items.iter().any(told) {
+            self.note(at, "did not connect to the hub's tools");
+            let why = "Claude Code did not connect to them, so this session can't start others or report.";
+            self.add(at, vec![Item::new(Kind::Error, title, why)]);
+        }
+    }
+
+    fn with_token(&self, token: &str) -> Option<usize> {
+        self.sessions.iter().position(|r| r.token == token)
+    }
+
+    /// A session of this orchestrator's own, by name.
+    fn child(&self, me: usize, name: &str) -> Answer<usize> {
+        let mine = |r: &Run| {
+            let s = &r.record.session;
+            s.name == name && s.parent.as_ref() == Some(&self.sessions[me].record.session.id)
+        };
+        let at = self.sessions.iter().position(mine);
+        at.ok_or(format!("You have no session named {name}."))
+    }
+
+    /// Session `me` uses one of the hub's tools.
+    fn tool(&mut self, me: usize, call: &Call) -> Answer<String> {
+        let arg = |k: &str| call.input[k].as_str().unwrap_or("").trim();
+        let Session { name, role, .. } = self.sessions[me].record.session.clone();
+        match (role, call.tool.as_str()) {
+            (Role::Orchestrator, "start_session") => {
+                let role = match arg("role") {
+                    "delivery" => Role::Delivery,
+                    "exploration" => Role::Exploration,
+                    _ => return Err("The role is delivery or exploration.".into()),
+                };
+                self.start_child(me, role, arg("name"), arg("brief"), arg("folder"))
+            }
+            (Role::Orchestrator, "list_sessions") => Ok(self.list_children(me)),
+            (Role::Orchestrator, "read_session") => {
+                let at = self.child(me, arg("name"))?;
+                Ok(self.sessions[at].last_part())
+            }
+            (Role::Orchestrator, "message_session") => {
+                let at = self.child(me, arg("name"))?;
+                if arg("text").is_empty() {
+                    return Err("There is nothing to send.".into());
+                }
+                let text = format!(
+                    "{MARK} Message from the orchestrator {name}:\n\n{}",
+                    arg("text")
+                );
+                self.send(at, Kind::Report, &text)?;
+                Ok("Sent.".into())
+            }
+            (Role::Delivery | Role::Exploration, "report") => {
+                self.report(me, arg("kind"), arg("summary"), arg("details"))
+            }
+            _ => Err(format!("You have no tool named {}.", call.tool)),
+        }
+    }
+
+    fn start_child(
+        &mut self,
+        me: usize,
+        role: Role,
+        name: &str,
+        brief: &str,
+        folder: &str,
+    ) -> Answer<String> {
+        let fits = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+        if name.is_empty() || name.chars().count() > 40 || !name.chars().all(fits) {
+            return Err("Give a name of at most 40 letters, digits and hyphens.".into());
+        }
+        if brief.is_empty() {
+            return Err("Give a brief. The session knows nothing else.".into());
+        }
+        if self.child(me, name).is_ok() {
+            return Err(format!(
+                "You already have a session named {name}. Write to it with message_session."
+            ));
+        }
+        let mine = self.sessions[me].record.clone();
+        let folder = match folder {
+            "" => mine.folder,
+            f if PathBuf::from(f).is_absolute() => f.into(),
+            _ => return Err("Give the folder's full path.".into()),
+        };
+        let id = self.create(NewSession {
+            name: name.into(),
+            role,
+            parent: Some(mine.session.id),
+            folder,
+            model: mine.model,
+            // The person chose it for the orchestrator, so no session gets a freer one.
+            permission_mode: mine.permission_mode,
+            brief: brief.into(),
+        })?;
+        let at = self.find(&id)?;
+        let text = format!(
+            "{MARK} Brief from the orchestrator {}:\n\n{brief}",
+            mine.session.name
+        );
+        self.send(at, Kind::Report, &text)?;
+        Ok(format!(
+            "Started {name}. Its reports will arrive as messages, so end your turn instead of waiting."
+        ))
+    }
+
+    fn list_children(&self, me: usize) -> String {
+        let id = &self.sessions[me].record.session.id;
+        let mine = self.sessions.iter().map(|r| &r.record);
+        let mine = mine.filter(|r| r.session.parent.as_ref() == Some(id));
+        let list: Vec<Value> = mine
+            .map(|r| {
+                let last = r
+                    .reports
+                    .last()
+                    .map(|l| format!("{}: {}", l.kind, l.summary));
+                json!({"name":r.session.name,"role":r.session.role,"state":r.session.state,
+                    "folder":r.folder,"last_report":last})
+            })
+            .collect();
+        serde_json::to_string_pretty(&list).unwrap_or_default()
+    }
+
+    fn report(&mut self, me: usize, kind: &str, summary: &str, details: &str) -> Answer<String> {
+        if !KINDS.contains(&kind) {
+            return Err(format!("The kind is one of {}.", KINDS.join(", ")));
+        }
+        if summary.is_empty() {
+            return Err("Give a summary of one sentence.".into());
+        }
+        let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+        self.sessions[me].record.reports.push(Report {
+            kind: kind.into(),
+            // It becomes part of a heading.
+            summary: summary.split_whitespace().collect::<Vec<_>>().join(" "),
+            details: details.into(),
+            at: since_1970.map_or(0, |d| d.as_secs()),
+            delivered: false,
+        });
+        // Kept before it is sent, so that it isn't lost if that fails.
+        self.save(me);
+        self.note(me, &format!("reported {kind}"));
+        let parent = self.sessions[me].record.session.parent.clone();
+        let parent = self.find(&parent.unwrap_or_default())?;
+        self.pass_on_reports(parent);
+        let arrived = self.sessions[me].record.reports.iter().all(|r| r.delivered);
+        Ok(if arrived {
+            "The orchestrator has it.".into()
+        } else {
+            "It is kept, and the orchestrator gets it as soon as it can be reached.".into()
+        })
+    }
+
+    /// Give an orchestrator the reports that it hasn't been sent.
+    fn pass_on_reports(&mut self, to: usize) {
+        let id = self.sessions[to].record.session.id.clone();
+        for at in 0..self.sessions.len() {
+            if self.sessions[at].record.session.parent.as_ref() != Some(&id) {
+                continue;
+            }
+            for i in 0..self.sessions[at].record.reports.len() {
+                let record = &self.sessions[at].record;
+                let (name, r) = (&record.session.name, &record.reports[i]);
+                if r.delivered {
+                    continue;
+                }
+                let text = format!(
+                    "{MARK} Automated report from session {name}: {}: {}\n\n{}",
+                    r.kind, r.summary, r.details
+                );
+                if let Err(e) = self.send(to, Kind::Report, text.trim_end()) {
+                    return self.note(to, &format!("did not get a report: {e}"));
+                }
+                self.sessions[at].record.reports[i].delivered = true;
+                self.save(at);
+            }
+        }
+    }
+
     fn turn_ended(&mut self, at: usize, v: &Value) {
         let how = v["terminal_reason"].as_str().or(v["subtype"].as_str());
         self.note(at, &format!("turn ended, {}", how.unwrap_or("unknown")));
@@ -574,6 +808,7 @@ impl Run {
     fn new(record: Record, items: Vec<Item>) -> Self {
         Run {
             record,
+            token: Uuid::new_v4().to_string(),
             items,
             live: String::new(),
             process: None,
@@ -590,6 +825,20 @@ impl Run {
         }
     }
 
+    /// The end of the conversation, for its orchestrator.
+    fn last_part(&self) -> String {
+        const ITEMS: usize = 20;
+        const LETTERS: usize = 1500;
+        let mut s = format!("It is {:?}.\n", self.record.session.state).to_lowercase();
+        for i in &self.items[self.items.len().saturating_sub(ITEMS)..] {
+            let cut = i.text.char_indices().nth(LETTERS);
+            let text = cut.map_or(i.text.as_str(), |(at, _)| &i.text[..at]);
+            let more = if cut.is_some() { " …" } else { "" };
+            s += &format!("\n{:?} {}\n{text}{more}\n", i.kind, i.title);
+        }
+        s
+    }
+
     fn write(&self, line: &Value) {
         if let Some(p) = &self.process {
             p.write(line);
@@ -598,17 +847,5 @@ impl Run {
 
     fn say(&self, text: &str) {
         self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
-    }
-}
-
-fn role_text(role: Role) -> &'static str {
-    match role {
-        Role::Orchestrator => {
-            "You are an orchestrator in Session hub. The person talks to you in its window."
-        }
-        Role::Delivery => "You are a delivery session in Session hub, started by an orchestrator.",
-        Role::Exploration => {
-            "You are an exploration session in Session hub, started by an orchestrator. Change nothing."
-        }
     }
 }

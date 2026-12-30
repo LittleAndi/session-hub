@@ -6,6 +6,7 @@ use hub::hub::{Config, Hub, StartError};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Need, Role, State, Update};
 use hub_core::wire::{Answer, NewSession, Request};
+use serde_json::json;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -64,6 +65,9 @@ fn session_in(folder: &Folder) -> NewSession {
 
 /// What a window that follows along has seen of one session.
 struct Window {
+    /// Follow only the session with this name. Needed where there are several.
+    only: Option<&'static str>,
+    ids: Vec<String>,
     updates: Receiver<Update>,
     items: Vec<Item>,
     live: String,
@@ -74,6 +78,8 @@ struct Window {
 impl Window {
     fn on(hub: &Hub) -> Self {
         Window {
+            only: None,
+            ids: vec![],
             updates: updates(hub),
             items: vec![],
             live: String::new(),
@@ -82,10 +88,35 @@ impl Window {
         }
     }
 
+    fn on_only(hub: &Hub, name: &'static str) -> Self {
+        Window {
+            only: Some(name),
+            ..Window::on(hub)
+        }
+    }
+
+    fn concerns(&mut self, u: &Update) -> bool {
+        let Some(only) = self.only else { return true };
+        match u {
+            Update::Whole { session, .. } if session.name == only => {
+                self.ids.push(session.id.clone());
+                true
+            }
+            Update::Whole { .. } => false,
+            Update::Changed { session } => session.name == only,
+            Update::Items { id, .. } | Update::Live { id, .. } => self.ids.contains(id),
+        }
+    }
+
     fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         while !done(self) {
             let u = self.updates.recv_timeout(Duration::from_secs(20));
-            match u.unwrap_or_else(|_| panic!("never {what}: {:?} {:#?}", self.state, self.items)) {
+            let u =
+                u.unwrap_or_else(|_| panic!("never {what}: {:?} {:#?}", self.state, self.items));
+            if !self.concerns(&u) {
+                continue;
+            }
+            match u {
                 Update::Whole {
                     session,
                     items,
@@ -425,6 +456,178 @@ fn the_log_has_no_conversation() {
     for private in ["secret", "Beställningar", "told to die"] {
         assert!(!log.contains(private), "{private} is in\n{log}");
     }
+}
+
+/// What the stand-in is told so that it uses one of the hub's tools.
+fn call(tool: &str, input: serde_json::Value) -> String {
+    format!("call {tool} {input}")
+}
+
+#[test]
+fn an_orchestrator_starts_a_session_and_hears_from_it() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let mut child = Window::on_only(&hub, "1412-gåvor");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let report = json!({"kind":"DONE","summary":"All\ngood","details":"Merged"});
+    let start = json!({"name":"1412-gåvor","role":"delivery","brief":call("report", report)});
+    send(&hub, &id, &call("start_session", start.clone())).unwrap();
+    // The report wakes the orchestrator, which answers it.
+    window.until_said(
+        "You said: [hub] Automated report from session 1412-gåvor: DONE: All good\n\nMerged",
+    );
+    child.until("done", |w| w.state == State::Idle);
+    assert_eq!(child.items[0].kind, Kind::Report);
+    assert!(
+        child.items[0]
+            .text
+            .starts_with("[hub] Brief from the orchestrator Beställningar:\n\ncall")
+    );
+    assert!(
+        child
+            .items
+            .iter()
+            .any(|i| i.text == "The orchestrator has it.")
+    );
+
+    // It can look at it, write to it, and not start it twice.
+    let ask = |window: &mut Window, tool, input, answer: &str| {
+        send(&hub, &id, &call(tool, input)).unwrap();
+        window.until(answer, |w| {
+            w.state == State::Idle
+                && w.last().text.starts_with("The hub said")
+                && w.last().text.contains(answer)
+        });
+    };
+    ask(
+        &mut window,
+        "list_sessions",
+        json!({}),
+        "\"last_report\": \"DONE: All good\"",
+    );
+    ask(
+        &mut window,
+        "read_session",
+        json!({"name":"1412-gåvor"}),
+        "The orchestrator has it.",
+    );
+    ask(
+        &mut window,
+        "start_session",
+        start,
+        "already have a session named",
+    );
+    let message = json!({"name":"1412-gåvor","text":"count"});
+    ask(&mut window, "message_session", message, "Sent.");
+    child.until_said("You have sent 2 messages.");
+    quit(&hub);
+}
+
+#[test]
+fn a_session_only_reaches_its_own() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let named = |name: &str, role, parent: Option<&String>| NewSession {
+        name: name.into(),
+        role,
+        parent: parent.cloned(),
+        ..session_in(&folder)
+    };
+    let one = create(&hub, named("one", Role::Orchestrator, None)).unwrap();
+    let two = create(&hub, named("two", Role::Orchestrator, None)).unwrap();
+    let child = create(&hub, named("child", Role::Exploration, Some(&one))).unwrap();
+    let start = json!({"name":"x","role":"delivery","brief":"b"});
+    let elsewhere = json!({"name":"x","role":"delivery","brief":"b","folder":"../up"});
+    for (id, name, tool, input, answer) in [
+        (
+            &two,
+            "two",
+            "read_session",
+            json!({"name":"child"}),
+            "You have no session named child.",
+        ),
+        (
+            &two,
+            "two",
+            "message_session",
+            json!({"name":"child","text":"hi"}),
+            "You have no session named child.",
+        ),
+        (
+            &two,
+            "two",
+            "report",
+            json!({"kind":"DONE","summary":"s"}),
+            "You have no tool named report.",
+        ),
+        (
+            &two,
+            "two",
+            "start_session",
+            elsewhere,
+            "Give the folder's full path.",
+        ),
+        (
+            &child,
+            "child",
+            "start_session",
+            start,
+            "You have no tool named start_session.",
+        ),
+        (
+            &child,
+            "child",
+            "report",
+            json!({"kind":"FINE","summary":"s"}),
+            "The kind is one of",
+        ),
+    ] {
+        let mut window = Window::on_only(&hub, name);
+        send(&hub, id, &call(tool, input)).unwrap();
+        window.until(answer, |w| {
+            let last = w.items.last().map_or("", |i| &i.text);
+            w.state == State::Idle && last.starts_with(&format!("The hub said: {answer}"))
+        });
+    }
+    quit(&hub);
+}
+
+#[test]
+fn a_report_waits_for_an_orchestrator_that_cannot_be_reached() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let elsewhere = folder.0.join("another repo");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let new = NewSession {
+        name: "child".into(),
+        role: Role::Exploration,
+        parent: Some(id.clone()),
+        folder: elsewhere,
+        ..session_in(&folder)
+    };
+    let child = create(&hub, new).unwrap();
+    let work = session_in(&folder).folder;
+    std::fs::remove_dir(&work).unwrap();
+    let mut window = Window::on_only(&hub, "child");
+    let report = json!({"kind":"DONE","summary":"Found it"});
+    send(&hub, &child, &call("report", report)).unwrap();
+    window.until("kept", |w| w.state == State::Idle);
+    assert!(
+        window.last().text.contains("It is kept"),
+        "{:?}",
+        window.last()
+    );
+
+    // Also over a restart.
+    quit(&hub);
+    let hub = hub_in(&folder);
+    std::fs::create_dir(&work).unwrap();
+    let mut window = Window::on_only(&hub, "Beställningar");
+    send(&hub, &id, "hello").unwrap();
+    window.until_said("You said: [hub] Automated report from session child: DONE: Found it");
+    quit(&hub);
 }
 
 /// Every session as a window that has just opened gets it.

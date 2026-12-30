@@ -14,7 +14,7 @@ window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  cl
 
 **A session** is an ordinary Claude Code session run with `claude -p`. Its conversation can be opened in a terminal with `claude --resume` and brought back.
 
-**The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own.
+**The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own. A report is saved before it is passed on, so one that can't be delivered waits for the orchestrator's next message.
 
 Both processes are the same program, so there is one file to build and install.
 
@@ -38,6 +38,7 @@ These cost time to find. Keep them in mind when writing the real version.
 - Pass the role's instructions and the MCP settings as files. `claude.cmd` can't take line breaks in an argument, and a token on the command line is visible to other programs.
 - Use `--resume` only when a transcript exists, otherwise `--session-id`.
 - Permission requests and questions arrive as `can_use_tool` control requests when `--permission-prompt-tool stdio` is set.
+- Set `alwaysLoad` for the hub in the MCP settings. Otherwise Claude Code hides the tools until the model searches for them.
 - A refused API request ends the turn with `subtype: "success"` and `is_error: true`. Only `is_error` tells.
 - An interrupt during a permission request withdraws it with `control_cancel_request`. The turn then ends as `error_during_execution`, with a diagnostic for its error text that isn't meant for people.
 - `set_model` and `set_permission_mode` control requests change a running session.

@@ -11,7 +11,10 @@
 //! | `slow` | writes 200 words, 20 ms apart |
 //! | `fail` | a turn that the API refused |
 //! | `die` | ends in the middle of the turn, with something on stderr |
+//! | `call` | uses one of the hub's tools: `call report {"kind":"DONE",…}` |
 //! | `count` | says how many messages the person has sent in the whole conversation |
+//!
+//! In a message that the hub passes on, the first word after the heading counts.
 //!
 //! Anything else is answered with `You said: …`.
 use hub_core::claude::{projects_dir, transcript_in};
@@ -27,6 +30,8 @@ struct Claude {
     model: String,
     mode: String,
     transcript: PathBuf,
+    /// The file with the hub's address and this session's token.
+    mcp: Option<String>,
     input: Receiver<Value>,
     /// Messages that came during a turn. They get turns of their own afterwards.
     queued: Vec<String>,
@@ -92,6 +97,7 @@ fn main() {
         model: value("--model").unwrap_or("sonnet".into()),
         mode: value("--permission-mode").unwrap_or("manual".into()),
         transcript,
+        mcp: value("--mcp-config"),
         input,
         queued: vec![],
     };
@@ -161,10 +167,15 @@ impl Claude {
             "permissionMode":if self.mode == "manual" { "default" } else { &self.mode },
             "apiKeySource":if key { "ANTHROPIC_API_KEY" } else { "none" },"claude_code_version":"2.1.358"}));
 
-        let played = match text.split_whitespace().next().unwrap_or("") {
+        let body = match text.split_once("\n\n") {
+            Some((head, body)) if head.starts_with("[hub]") => body,
+            _ => text,
+        };
+        let played = match body.split_whitespace().next().unwrap_or("") {
             "tool" => self.read_a_file(),
             "permission" => self.ask_permission(),
             "question" => self.ask_a_question(),
+            "call" => self.use_the_hub(body),
             "slow" => self.say(&"word ".repeat(200), Duration::from_millis(20)),
             "fail" => {
                 let why = "API Error: 400 This is what a refused request looks like";
@@ -204,6 +215,41 @@ impl Claude {
         let id = self.call("Read", json!({"file_path":"greeting.txt"}));
         self.returned(&id, "1\tHello\n2\t", false);
         self.say_all("It says **Hello**.")
+    }
+
+    fn use_the_hub(&mut self, text: &str) -> Result<(), Cut> {
+        let mut words = text.splitn(3, ' ').skip(1);
+        let (tool, input) = (words.next().unwrap_or(""), words.next().unwrap_or("{}"));
+        let input: Value = serde_json::from_str(input).expect("the arguments are JSON");
+        let id = self.call(&format!("mcp__hub__{tool}"), input.clone());
+        let (text, failed) = self.post(tool, &input);
+        self.returned(&id, &text, failed);
+        self.say_all(&format!("The hub said: {text}"))
+    }
+
+    /// Call a tool over MCP, with only what this one server needs.
+    fn post(&self, tool: &str, input: &Value) -> (String, bool) {
+        let file = std::fs::read(self.mcp.as_ref().expect("--mcp-config")).unwrap();
+        let hub = &serde_json::from_slice::<Value>(&file).unwrap()["mcpServers"]["hub"];
+        let host = hub["url"].as_str().unwrap().trim_start_matches("http://");
+        let host = host.trim_end_matches("/mcp");
+        let token = hub["headers"]["Authorization"].as_str().unwrap();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":input}});
+        let body = body.to_string();
+        let mut s = std::net::TcpStream::connect(host).unwrap();
+        write!(
+            s,
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: {token}\r\nConnection: close\r\n\
+            Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let answer = std::io::read_to_string(s).unwrap();
+        let (_, answer) = answer.split_once("\r\n\r\n").unwrap();
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or("").into();
+        (text, result["isError"] == true)
     }
 
     fn ask_permission(&mut self) -> Result<(), Cut> {

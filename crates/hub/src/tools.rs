@@ -1,0 +1,272 @@
+//! The hub's own tools, which sessions reach over MCP. Each session has a token that says who is calling.
+//!
+//! This part speaks HTTP and JSON-RPC and knows what the tools look like. What they do is in `hub`.
+use crate::store::KINDS;
+use hub_core::session::Role;
+use serde_json::{Value, json};
+use std::io::Read;
+use std::sync::Arc;
+use tiny_http::{Header, Method, Request, Response, Server};
+
+/// Enough for calls that come at the same time. Each is answered in moments.
+const THREADS: usize = 4;
+/// No brief or report is near this.
+const LARGEST: u64 = 1 << 20;
+
+/// A tool call: its name and arguments.
+pub struct Call {
+    pub tool: String,
+    pub input: Value,
+}
+
+/// Answers for the session that has a token.
+pub trait Desk: Clone + Send + 'static {
+    /// `None` when no session has it.
+    fn role_of(&self, token: &str) -> Option<Role>;
+    /// What the session is told, also when it is an error.
+    fn call(&self, token: &str, call: Call) -> Result<String, String>;
+}
+
+pub struct Tools {
+    server: Arc<Server>,
+    pub port: u16,
+}
+
+impl Tools {
+    pub fn listen() -> std::io::Result<Self> {
+        let server = Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
+        let port = server.server_addr().to_ip().map_or(0, |a| a.port());
+        Ok(Tools {
+            server: Arc::new(server),
+            port,
+        })
+    }
+
+    pub fn serve(&self, desk: &impl Desk) {
+        for _ in 0..THREADS {
+            let (server, desk) = (self.server.clone(), desk.clone());
+            std::thread::spawn(move || {
+                for request in server.incoming_requests() {
+                    answer(request, &desk);
+                }
+            });
+        }
+    }
+}
+
+impl Drop for Tools {
+    fn drop(&mut self) {
+        (0..THREADS).for_each(|_| self.server.unblock());
+    }
+}
+
+/// The MCP settings for one session's Claude Code.
+pub fn settings(port: u16, token: &str) -> Value {
+    // Without `alwaysLoad` Claude Code hides the tools until the model searches for them.
+    json!({"mcpServers":{"hub":{"type":"http","alwaysLoad":true,"url":format!("http://127.0.0.1:{port}/mcp"),
+        "headers":{"Authorization":format!("Bearer {token}")}}}})
+}
+
+fn answer(mut request: Request, desk: &impl Desk) {
+    let header = |name: &'static str| {
+        let found = request.headers().iter().find(|h| h.field.equiv(name));
+        found.map(|h| h.value.as_str().to_string())
+    };
+    // A web page can reach this port too, but not without these giving it away.
+    let local =
+        header("Host").is_some_and(|h| h.starts_with("127.0.0.1:")) && header("Origin").is_none();
+    let token = header("Authorization").unwrap_or_default();
+    let token = token
+        .strip_prefix("Bearer ")
+        .unwrap_or_default()
+        .to_string();
+    let role = if local { desk.role_of(&token) } else { None };
+    let (code, body) = match role {
+        None => (403, String::new()),
+        Some(_) if *request.method() != Method::Post => (405, String::new()),
+        Some(role) => {
+            let mut body = vec![];
+            let _ = request.as_reader().take(LARGEST).read_to_end(&mut body);
+            match serde_json::from_slice::<Value>(&body) {
+                // A notification. There is nothing to say to it.
+                Ok(q) if q["id"].is_null() => (202, String::new()),
+                Ok(q) => (200, reply(&q, role, &token, desk).to_string()),
+                Err(_) => (400, String::new()),
+            }
+        }
+    };
+    let json = Header::from_bytes("Content-Type", "application/json").expect("a valid header");
+    let response = Response::from_string(body)
+        .with_status_code(code)
+        .with_header(json);
+    let _ = request.respond(response);
+}
+
+fn reply(q: &Value, role: Role, token: &str, desk: &impl Desk) -> Value {
+    let params = &q["params"];
+    let result = match q["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            json!({"protocolVersion":params["protocolVersion"],"capabilities":{"tools":{}},
+            "serverInfo":{"name":"hub","version":env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":tools_for(role)}),
+        "tools/call" => {
+            let outcome = desk.call(
+                token,
+                Call {
+                    tool: params["name"].as_str().unwrap_or("").into(),
+                    input: params["arguments"].clone(),
+                },
+            );
+            let failed = outcome.is_err();
+            let text = outcome.unwrap_or_else(|e| e);
+            json!({"content":[{"type":"text","text":text}],"isError":failed})
+        }
+        _ => {
+            return json!({"jsonrpc":"2.0","id":q["id"],"error":{"code":-32601,"message":"not supported"}});
+        }
+    };
+    json!({"jsonrpc":"2.0","id":q["id"],"result":result})
+}
+
+fn tools_for(role: Role) -> Value {
+    let text = |about: &str| json!({"type":"string","description":about});
+    let name = || text("The session's name");
+    if role != Role::Orchestrator {
+        return json!([tool(
+            "report",
+            "Tell the orchestrator that started you how the work goes. It wakes the orchestrator.",
+            &[],
+            json!({"kind":{"type":"string","enum":KINDS},
+                "summary":text("One sentence"),
+                "details":text("What was done or found, how it was checked, links, and open questions")})
+        )]);
+    }
+    json!([
+        tool(
+            "start_session",
+            "Start a session that works by itself and reports back to you. It knows nothing but its brief.",
+            &["folder"],
+            json!({"name":text("A short name of letters, digits and hyphens, such as 1412-gift-cards"),
+                "role":{"type":"string","enum":["delivery","exploration"],
+                    "description":"A delivery builds something. An exploration finds something out and changes nothing."},
+                "brief":text("Everything it needs to know"),
+                "folder":text("The full path of the repository to work in, when it isn't your own folder")})
+        ),
+        tool(
+            "list_sessions",
+            "List your sessions with what they are doing and their last report.",
+            &[],
+            json!({})
+        ),
+        tool(
+            "read_session",
+            "Read the last part of a session's conversation, when its reports aren't enough.",
+            &[],
+            json!({"name":name()})
+        ),
+        tool(
+            "message_session",
+            "Send a message to one of your sessions. It wakes the session if it was idle or stopped.",
+            &[],
+            json!({"name":name(),"text":text("The message")})
+        ),
+    ])
+}
+
+fn tool(name: &str, about: &str, optional: &[&str], properties: Value) -> Value {
+    let all = properties.as_object().into_iter().flatten();
+    let required: Vec<_> = all
+        .map(|(k, _)| k)
+        .filter(|k| !optional.contains(&k.as_str()))
+        .collect();
+    json!({"name":name,"description":about,
+        "inputSchema":{"type":"object","properties":properties,"required":required}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Write, read_to_string};
+    use std::net::TcpStream;
+
+    #[derive(Clone)]
+    struct TestDesk;
+
+    impl Desk for TestDesk {
+        fn role_of(&self, token: &str) -> Option<Role> {
+            (token == "secret").then_some(Role::Delivery)
+        }
+        fn call(&self, _: &str, call: Call) -> Result<String, String> {
+            Err(format!("{} {}", call.tool, call.input))
+        }
+    }
+
+    fn post(port: u16, headers: &str, body: &str) -> (String, Value) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let length = body.len();
+        write!(
+            s,
+            "POST /mcp HTTP/1.1\r\nConnection: close\r\nContent-Length: {length}\r\n{headers}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let answer = read_to_string(s).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let code = head.split(' ').nth(1).unwrap().into();
+        (code, serde_json::from_str(body).unwrap_or_default())
+    }
+
+    #[test]
+    fn answers_only_with_a_token_and_from_here() {
+        let tools = Tools::listen().unwrap();
+        tools.serve(&TestDesk);
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        for (headers, code) in [
+            ("Host: 127.0.0.1:1\r\nAuthorization: Bearer secret", "200"),
+            ("Host: 127.0.0.1:1", "403"),
+            ("Host: 127.0.0.1:1\r\nAuthorization: Bearer wrong", "403"),
+            ("Host: evil.example\r\nAuthorization: Bearer secret", "403"),
+            (
+                "Host: 127.0.0.1:1\r\nOrigin: http://evil.example\r\nAuthorization: Bearer secret",
+                "403",
+            ),
+        ] {
+            assert_eq!(post(tools.port, headers, ping).0, code, "{headers}");
+        }
+    }
+
+    #[test]
+    fn speaks_mcp() {
+        let tools = Tools::listen().unwrap();
+        tools.serve(&TestDesk);
+        let ask = |body: Value| {
+            let headers = "Host: 127.0.0.1:1\r\nAuthorization: Bearer secret";
+            post(tools.port, headers, &body.to_string())
+        };
+        let started =
+            ask(json!({"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+        assert_eq!(started.1["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(ask(json!({"method":"notifications/initialized"})).0, "202");
+        let list = ask(json!({"id":2,"method":"tools/list"})).1;
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(list["result"]["tools"][0]["name"], "report");
+        let called = ask(
+            json!({"id":3,"method":"tools/call","params":{"name":"report","arguments":{"a":1}}}),
+        );
+        assert_eq!(called.1["result"]["isError"], true);
+        assert_eq!(called.1["result"]["content"][0]["text"], "report {\"a\":1}");
+        assert_eq!(
+            ask(json!({"id":4,"method":"other"})).1["error"]["code"],
+            -32601
+        );
+    }
+
+    #[test]
+    fn only_the_folder_is_optional() {
+        let all = tools_for(Role::Orchestrator);
+        let start = &all[0]["inputSchema"];
+        assert_eq!(start["required"], json!(["brief", "name", "role"]));
+        assert!(start["properties"]["folder"].is_object());
+    }
+}
