@@ -620,10 +620,18 @@ fn an_orchestrator_hears_when_a_session_says_nothing() {
     window.until("listed", |w| {
         w.items.iter().any(|i| i.text.contains("\"directly\""))
     });
-    for text in [report("DONE"), "hello".into()] {
+    let tell = |text: &str| {
         let message = json!({"name":"x","text":text});
         send(&hub, &id, &call("message_session", message)).unwrap();
-    }
+    };
+    tell(&report("DONE"));
+    // A report that comes after a message counts for it, so the next one waits for this.
+    window.until("done", |w| {
+        w.items
+            .iter()
+            .any(|i| i.kind == Kind::Report && i.text.contains("x: DONE"))
+    });
+    tell("hello");
     window.until("silent again", |w| silent(w) == 2);
     quit(&hub);
 }
