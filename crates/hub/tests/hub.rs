@@ -536,7 +536,11 @@ fn an_orchestrator_starts_a_session_and_hears_from_it() {
         "already have a session named",
     );
     let message = json!({"name":"1412-gåvor","text":"count"});
-    ask(&mut window, "message_session", message, "Sent.");
+    send(&hub, &id, &call("message_session", message)).unwrap();
+    // Something may follow at once, since the session won't report on it.
+    window.until("sent", |w| {
+        w.items.iter().any(|i| i.text == "The hub said: Sent.")
+    });
     child.until_said("You have sent 2 messages.");
     quit(&hub);
 }
