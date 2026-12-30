@@ -2,6 +2,7 @@
 //!
 //! Everything here runs on the window's own thread. What comes from the hub on other threads is handed over to it
 //! with `later`.
+use crate::menu::Menu;
 use crate::needs::Questions;
 use crate::rows::Conversation;
 use crate::{App, Light, NeedView, SessionRow, Setup as SetupView, link, needs, words};
@@ -41,6 +42,7 @@ pub struct Window {
     list: Rc<VecModel<SessionRow>>,
     /// What the person has picked in questions that aren't answered yet, by the need's id.
     questions: HashMap<String, Questions>,
+    menu: Menu,
 }
 
 struct Entry {
@@ -65,6 +67,7 @@ impl Window {
             folded: HashSet::from([PUT_AWAY.into()]),
             list,
             questions: HashMap::new(),
+            menu: Menu::default(),
         };
         WINDOW.set(Some(window));
         app.on_choose(|id| with(|w| w.choose(&id)));
@@ -83,6 +86,7 @@ impl Window {
                 w.request(Request::PutAway { session, away }, Window::done);
             });
         });
+        app.on_written(|_| with(Window::show_menu));
         app.on_interrupt(|| with(Window::interrupt));
         app.on_allow(|| with(|w| w.answer(|_| Some(Answer::Allow))));
         app.on_refuse(|| with(|w| w.answer(|_| Some(Answer::Refuse))));
@@ -177,6 +181,10 @@ impl Window {
                 let Some(at) = self.find(&id) else { return };
                 self.entries[at].conversation.write(&more);
                 self.grew(&id);
+            }
+            Update::Commands { id, all } => {
+                self.menu.learn(id, all);
+                self.show_menu();
             }
         }
     }
@@ -484,6 +492,23 @@ impl Window {
             app.invoke_show_end();
         } else if let Some(draft) = self.drafts.get_mut(session) {
             *draft = rest(draft);
+        }
+    }
+
+    /// The commands that fit what is in the message box.
+    fn show_menu(&mut self) {
+        let app = self.app.unwrap();
+        if self.menu.show(&app, &self.selected, &app.get_draft()) {
+            let session = self.selected.clone();
+            let request = Request::Wake {
+                session: session.clone(),
+            };
+            self.request(request, move |w, outcome| {
+                if outcome.is_err() {
+                    w.menu.not_woken(&session);
+                }
+                w.done(outcome);
+            });
         }
     }
 
