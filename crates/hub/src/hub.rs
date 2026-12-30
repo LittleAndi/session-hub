@@ -442,6 +442,7 @@ impl Inner {
                 if (account == Account::default() || window(&Update::Account { account }))
                     && self.sessions.iter().all(|r| window(&r.whole()))
                     && commands.all(|c| window(&c))
+                    && (!self.quitting || window(&Update::Ending))
                 {
                     self.windows.push(window);
                 }
