@@ -50,6 +50,11 @@ pub enum Request {
         setup: Setup,
         for_sessions: Option<Setup>,
     },
+    /// An orchestrator's repositories besides its own folder. It can only start sessions in these.
+    Repos {
+        session: String,
+        repos: Vec<PathBuf>,
+    },
     /// Stop what a session is doing, but keep it running.
     Interrupt { session: String },
     /// End a session's process. The next message starts it again.

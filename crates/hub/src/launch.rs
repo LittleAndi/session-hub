@@ -1,5 +1,5 @@
 //! The command line for one Claude Code session that the hub talks to over stdin and stdout.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use uuid::Uuid;
 
@@ -18,6 +18,8 @@ pub struct Launch<'a> {
     pub resume: bool,
     pub name: &'a str,
     pub folder: &'a Path,
+    /// Other folders that it may read and work in.
+    pub more_folders: &'a [PathBuf],
     pub model: &'a str,
     pub permission_mode: &'a str,
     /// The role's instructions. In a file, since claude.cmd can't take line breaks in an argument.
@@ -29,6 +31,10 @@ pub struct Launch<'a> {
 impl Launch<'_> {
     pub fn command(&self) -> Command {
         let mut c = Command::new(self.claude);
+        if !self.more_folders.is_empty() {
+            // It takes everything up to the next flag.
+            c.arg("--add-dir").args(self.more_folders);
+        }
         c.args(["-p", "--verbose", "--include-partial-messages"])
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
@@ -60,7 +66,7 @@ impl Launch<'_> {
     }
 }
 
-fn hide_console(c: &mut Command) {
+pub fn hide_console(c: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -80,6 +86,7 @@ mod tests {
             resume,
             name: "orchestrator",
             folder: Path::new("."),
+            more_folders: &[],
             model: "sonnet",
             permission_mode: "manual",
             role_file: Path::new("role.txt"),

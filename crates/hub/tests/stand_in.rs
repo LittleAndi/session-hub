@@ -28,6 +28,7 @@ impl Session {
             resume,
             name: "test",
             folder: &folder.0,
+            more_folders: &[],
             model: "sonnet",
             permission_mode: "manual",
             role_file: &folder.0.join("role.txt"),

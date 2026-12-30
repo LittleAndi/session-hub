@@ -20,6 +20,8 @@ pub enum Role {
 pub enum State {
     /// No process. The next message starts one.
     Stopped,
+    /// Has something to do, but waits for its turn or for its worktree.
+    Queued,
     Idle,
     Working,
     /// Something in `needs` waits for the person.
@@ -79,6 +81,9 @@ pub struct Session {
     pub parent: Option<String>,
     /// Where it works.
     pub folder: PathBuf,
+    /// An orchestrator's other repositories, besides the one in `folder`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<PathBuf>,
     /// What the person chose.
     pub setup: Setup,
     /// For the sessions that an orchestrator starts: what they get, and the freest mode it may give them.

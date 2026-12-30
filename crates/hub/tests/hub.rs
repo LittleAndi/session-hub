@@ -2,7 +2,7 @@
 mod common;
 
 use common::{Folder, STAND_IN};
-use hub::hub::{Config, Hub, IDLE, StartError};
+use hub::hub::{Config, Hub, IDLE, SESSIONS, StartError};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 use hub_core::wire::{Answer, NewSession, Request};
@@ -47,6 +47,7 @@ fn config(folder: &Folder) -> Config {
         claude: Some(STAND_IN.into()),
         claude_config: Some(folder.0.join("claude")),
         idle: IDLE,
+        sessions: SESSIONS,
     }
 }
 
@@ -838,7 +839,7 @@ fn sessions_end_when_the_hub_is_killed() {
     let mut window = Window::on(&hub);
     window.until("told", |w| w.items.len() == 2);
     assert_eq!(window.items[0], Item::new(Kind::User, "", "slow"));
-    assert_eq!(window.items[1].title, "The work could not go on");
+    assert_eq!(window.items[1].title, "The session could not start");
     assert_eq!(window.state, State::Stopped);
     quit(&hub);
 }
@@ -990,4 +991,249 @@ fn a_hub_to_kill() {
     window.until("writing", |w| !w.live.is_empty());
     println!("writing now");
     std::thread::sleep(Duration::from_secs(60));
+}
+
+fn start(name: &str, role: &str, brief: &str) -> String {
+    call(
+        "start_session",
+        json!({"name":name,"role":role,"brief":brief}),
+    )
+}
+
+/// Everything that the hub has now, by the session's name.
+fn session(hub: &Hub, name: &str) -> Session {
+    let found = updates(hub).into_iter().find_map(|u| match u {
+        Update::Whole { session, .. } if session.name == name => Some(session),
+        _ => None,
+    });
+    found.unwrap()
+}
+
+#[test]
+fn four_orchestrators_share_one_limit_without_mixing() {
+    let folder = Folder::new();
+    let config = Config {
+        sessions: 2,
+        ..config(&folder)
+    };
+    let hub = Hub::start(config).unwrap();
+    let all = updates(&hub);
+    let names = ["ett", "två", "tre", "fyra"];
+    for name in names {
+        let new = NewSession {
+            name: name.into(),
+            ..session_in(&folder)
+        };
+        let id = create(&hub, new).unwrap();
+        // The same names under each, to see that they aren't mixed up.
+        for child in ["a", "b"] {
+            let report = json!({"kind":"DONE","summary":format!("{child} for {name}")});
+            let brief = call("report", report);
+            send(&hub, &id, &start(child, "exploration", &brief)).unwrap();
+        }
+    }
+    let mut parents = std::collections::HashMap::new();
+    let mut running = std::collections::HashSet::new();
+    let (mut most, mut waited) = (0, false);
+    let mut heard = std::collections::BTreeSet::new();
+    while heard.len() < 8 {
+        let update = all.recv_timeout(Duration::from_secs(20));
+        match update.unwrap_or_else(|_| panic!("only heard {heard:?}")) {
+            Update::Whole { session, .. } | Update::Changed { session } => {
+                waited |= session.state == State::Queued && session.parent.is_some();
+                if session.parent.is_some() {
+                    match session.state {
+                        State::Working | State::Idle => running.insert(session.id.clone()),
+                        State::Stopped => running.remove(&session.id),
+                        _ => false,
+                    };
+                    most = most.max(running.len());
+                }
+                parents.insert(session.id, session.name);
+            }
+            Update::Items { id, items } => {
+                for i in items.iter().filter(|i| i.text.contains("Automated report")) {
+                    let to = &parents[&id];
+                    assert!(i.text.ends_with(&format!(" for {to}")), "{to}: {}", i.text);
+                    assert!(heard.insert(i.text.clone()), "twice: {}", i.text);
+                }
+            }
+            Update::Live { .. } => {}
+        }
+    }
+    assert!(waited);
+    assert_eq!(most, 2);
+    quit(&hub);
+}
+
+#[test]
+fn the_person_does_not_wait_for_a_turn() {
+    let folder = Folder::new();
+    let config = Config {
+        sessions: 1,
+        ..config(&folder)
+    };
+    let hub = Hub::start(config).unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let mut second = Window::on_only(&hub, "second");
+    send(&hub, &id, &start("first", "exploration", "permission")).unwrap();
+    send(&hub, &id, &start("second", "exploration", "hello")).unwrap();
+    // The first has asked the person something, so it doesn't make room.
+    second.until("queued", |w| w.state == State::Queued);
+    let second_id = session(&hub, "second").id;
+    send(&hub, &second_id, "now").unwrap();
+    second.until_said("You said: now");
+    // It had its brief first.
+    let brief = |i: &Item| i.kind == Kind::Assistant && i.text.ends_with("hello");
+    assert!(second.items.iter().any(brief), "{:#?}", second.items);
+    quit(&hub);
+}
+
+#[test]
+fn a_queued_session_is_still_queued_after_a_restart() {
+    let folder = Folder::new();
+    let limited = || Config {
+        sessions: 1,
+        ..config(&folder)
+    };
+    let hub = Hub::start(limited()).unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let mut second = Window::on_only(&hub, "second");
+    send(&hub, &id, &start("first", "exploration", "permission")).unwrap();
+    send(&hub, &id, &start("second", "exploration", "count")).unwrap();
+    second.until("queued", |w| w.state == State::Queued);
+    quit(&hub);
+
+    let hub = Hub::start(limited()).unwrap();
+    let mut second = Window::on_only(&hub, "second");
+    second.until_said("You have sent 1 messages.");
+    quit(&hub);
+}
+
+#[test]
+fn an_orchestrator_works_in_the_folders_it_was_given() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let other = folder.0.join("other repo");
+    std::fs::create_dir(&other).unwrap();
+    let input = json!({"name":"x","role":"exploration","brief":"hello","folder":other});
+    send(&hub, &id, &call("start_session", input.clone())).unwrap();
+    window.until("refused", |w| {
+        w.items
+            .iter()
+            .any(|i| i.text.contains("Ask them to add it"))
+    });
+    let repos = |repos: Vec<_>| {
+        let session = id.clone();
+        hub.ask(Request::Repos { session, repos })
+    };
+    assert!(repos(vec![folder.0.join("missing")]).is_err());
+    repos(vec![other.clone()]).unwrap();
+    // The process is replaced by one that knows, and then the same thing works.
+    window.until("asleep", |w| w.state == State::Stopped);
+    let mut child = Window::on_only(&hub, "x");
+    send(&hub, &id, &call("start_session", input)).unwrap();
+    child.until("idle", |w| w.state == State::Idle);
+    assert_eq!(session(&hub, "x").folder, other);
+    quit(&hub);
+}
+
+fn git(folder: &std::path::Path, args: &[&str]) -> String {
+    let mut c = Command::new("git");
+    c.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+    let out = c.arg("-C").arg(folder).args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+#[test]
+fn each_delivery_has_a_worktree_until_its_work_is_merged() {
+    let folder = Folder::new();
+    let new = session_in(&folder);
+    let mine = new.folder.clone();
+    git(&mine, &["init", "-q", "-b", "main"]);
+    git(&mine, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let hub = hub_in(&folder);
+    let id = create(&hub, new).unwrap();
+    let names = ["räkna", "spara"];
+    for name in names {
+        let mut w = Window::on_only(&hub, name);
+        send(&hub, &id, &start(name, "delivery", "hello")).unwrap();
+        w.until("idle", |w| w.state == State::Idle);
+    }
+    let [a, b] = names.map(|n| session(&hub, n));
+    for s in [&a, &b] {
+        assert!(s.folder.starts_with(mine.join(".claude")), "{:?}", s.folder);
+        assert!(s.folder.is_dir());
+    }
+    assert_ne!(a.folder, b.folder);
+    assert_eq!(git(&mine, &["status", "--porcelain"]), "");
+
+    // One has work that isn't merged. Both say that they are done and end.
+    git(&b.folder, &["switch", "-q", "-c", "spara"]);
+    std::fs::write(b.folder.join("new.txt"), "x").unwrap();
+    git(&b.folder, &["add", "-A"]);
+    git(&b.folder, &["commit", "-q", "-m", "work"]);
+    let finish = |s: &Session, name| {
+        let mut w = Window::on_only(&hub, name);
+        let done = call("report", json!({"kind":"DONE","summary":"done"}));
+        send(&hub, &s.id, &done).unwrap();
+        w.until("done", |w| w.state == State::Idle);
+        stop(&hub, &s.id);
+        w.until("stopped", |w| w.state == State::Stopped);
+    };
+    let gone = |s: &Session| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while s.folder.exists() {
+            assert!(Instant::now() < end, "{:?} is still there", s.folder);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    finish(&b, "spara");
+    finish(&a, "räkna");
+    gone(&a);
+    assert!(b.folder.join("new.txt").is_file());
+
+    // It can be woken all the same, in the same place.
+    let mut w = Window::on_only(&hub, "räkna");
+    send(&hub, &a.id, "count").unwrap();
+    w.until_said("You have sent 3 messages.");
+    assert!(a.folder.is_dir());
+
+    git(&mine, &["merge", "-q", "spara"]);
+    stop(&hub, &a.id);
+    gone(&b);
+    quit(&hub);
+}
+
+#[test]
+fn a_delivery_without_a_worktree_does_not_start() {
+    let folder = Folder::new();
+    let new = session_in(&folder);
+    let mine = new.folder.clone();
+    git(&mine, &["init", "-q"]);
+    // There is no commit to start from.
+    let hub = hub_in(&folder);
+    let id = create(&hub, new).unwrap();
+    let mut w = Window::on_only(&hub, "x");
+    let mut parent = Window::on_only(&hub, "Beställningar");
+    send(&hub, &id, &start("x", "delivery", "count")).unwrap();
+    w.until("failed", |w| w.items.iter().any(|i| i.kind == Kind::Error));
+    assert_eq!(w.state, State::Stopped);
+    parent.until("told", |w| {
+        w.items.iter().any(|i| i.text.contains("x could not start"))
+    });
+    // When it can, it still has its brief.
+    git(&mine, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let x = session(&hub, "x").id;
+    send(&hub, &x, "go on").unwrap();
+    w.until_said("You said: go on");
+    assert!(
+        w.items
+            .iter()
+            .any(|i| i.text == "You have sent 1 messages.")
+    );
+    quit(&hub);
 }

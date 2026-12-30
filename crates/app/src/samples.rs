@@ -66,6 +66,7 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
         role,
         parent: parent.map(Into::into),
         folder: "C:\\Workspace\\webshop".into(),
+        repos: vec![],
         setup: Setup {
             model: "sonnet".into(),
             mode: Mode::Manual,

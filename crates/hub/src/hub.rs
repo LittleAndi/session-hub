@@ -8,6 +8,7 @@ use crate::process::{Output, Process};
 use crate::roles::{MARK, instructions};
 use crate::store::{KINDS, Record, Report, Store, VERSION};
 use crate::tools::{Call, Desk, Tools, settings};
+use crate::worktree::{Worktree, make, name_for, remove_if_merged};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
 use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
@@ -15,7 +16,7 @@ pub use hub_core::wire::NewSession;
 use hub_core::wire::{Answer as Chosen, Outcome, Request};
 use serde_json::{Value, json};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
@@ -27,6 +28,9 @@ const TIME_TO_END: Duration = Duration::from_secs(8);
 
 /// A process holds about 250 MB on Windows, and starting it again takes a few seconds.
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// How many sessions that orchestrators have started may have a process at once.
+pub const SESSIONS: usize = 4;
 
 /// After this many tries a turn that never finishes is left to the person.
 const TRIES: u32 = 3;
@@ -40,6 +44,8 @@ pub struct Config {
     pub claude_config: Option<PathBuf>,
     /// How long a session may do nothing before its process is ended to free the memory.
     pub idle: Duration,
+    /// How many sessions besides the orchestrators may have a process at once, over all of them.
+    pub sessions: usize,
 }
 
 #[derive(Debug)]
@@ -77,6 +83,10 @@ enum Message {
     Tool(String, Call, Sender<Answer<String>>),
     /// From the process with this number.
     Output(String, u64, Output),
+    /// A worktree for this session is ready. `None` when its folder isn't in a repository.
+    Made(String, Answer<Option<Worktree>>),
+    /// Whether this session's worktree was removed.
+    Removed(String, Answer<bool>),
 }
 
 /// Takes updates until it says no.
@@ -133,6 +143,7 @@ impl Hub {
         inner.load();
         let thread = std::thread::spawn(move || {
             inner.go_on();
+            inner.tidy();
             inner.run(&messages);
         });
         Ok(Hub {
@@ -194,13 +205,24 @@ struct Run {
     unsettled: Vec<(String, Setup)>,
     /// The number of the last process.
     number: u64,
-    /// Messages for the next process, while the last one is ending. Two must never write one conversation.
+    /// Messages for the next process. They are the last of the record's `unanswered`.
     waiting: Vec<String>,
+    /// The last hub ended in the middle of a turn, and the next process goes on with it.
+    cut_off: bool,
+    /// Starts whatever the limit says: the person wrote to it, or it is an orchestrator.
+    urgent: bool,
+    /// Git is at work on its worktree, on another thread.
+    git: bool,
+    /// Its folder isn't in a repository, so there is no worktree to make.
+    plain: bool,
+    /// Its process was started with settings that have changed since, and that a running one can't take.
+    outdated: bool,
 }
 
 impl Inner {
     fn run(&mut self, messages: &Receiver<Message>) {
         loop {
+            self.fill_slots();
             let message = match self.next_sleep() {
                 None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())),
@@ -221,20 +243,149 @@ impl Inner {
 
     /// When the next idle session is due to have its process ended.
     fn next_sleep(&self) -> Option<Instant> {
-        let since = self.sessions.iter().filter_map(Run::idle_since);
-        since.min().map(|s| s + self.config.idle)
+        let due = self.sessions.iter().filter_map(|r| self.sleeps_at(r));
+        due.min()
+    }
+
+    fn sleeps_at(&self, r: &Run) -> Option<Instant> {
+        let patience = if r.outdated {
+            Duration::ZERO
+        } else {
+            self.config.idle
+        };
+        r.idle_since().map(|s| s + patience)
+    }
+
+    fn put_to_sleep(&mut self) {
+        for at in 0..self.sessions.len() {
+            let due = self.sleeps_at(&self.sessions[at]);
+            if due.is_some_and(|d| d <= Instant::now()) {
+                self.sleep(at, "has been idle, so its process ends");
+            }
+        }
     }
 
     /// The conversation goes on in a new process at the next message.
-    fn put_to_sleep(&mut self) {
-        for at in 0..self.sessions.len() {
-            let since = self.sessions[at].idle_since();
-            if since.is_some_and(|s| s.elapsed() >= self.config.idle) {
-                self.note(at, "has been idle, so its process ends");
-                if let Some(p) = &mut self.sessions[at].process {
-                    p.stop(TIME_TO_END);
+    fn sleep(&mut self, at: usize, why: &str) {
+        self.note(at, why);
+        if let Some(p) = &mut self.sessions[at].process {
+            p.stop(TIME_TO_END);
+        }
+    }
+
+    /// Start the sessions that wait for their turn, as far as the limit allows.
+    fn fill_slots(&mut self) {
+        let mut queued: Vec<usize> = (0..self.sessions.len())
+            .filter(|&at| self.sessions[at].can_start())
+            .collect();
+        if queued.is_empty() || self.quitting {
+            return;
+        }
+        queued.sort_by_key(|&at| (!self.sessions[at].urgent, self.sessions[at].quiet_since));
+        let mut taken = self.sessions.iter().filter(|r| r.takes_slot()).count();
+        let mut left = 0;
+        for at in queued {
+            let r = &self.sessions[at];
+            if !r.urgent && taken >= self.config.sessions {
+                left += 1;
+                continue;
+            }
+            taken += usize::from(r.is_child());
+            if let Err(e) = self.begin(at) {
+                self.could_not_start(at, &e);
+            }
+        }
+        if left == 0 {
+            return;
+        }
+        // Sessions that have nothing to do make room, the one that has been idle the longest first.
+        let mine = |r: &&Run| r.is_child();
+        let ending = |r: &Run| r.process.as_ref().is_some_and(Process::is_stopping);
+        let ending = self.sessions.iter().filter(mine).filter(|r| ending(r));
+        let wanted = (taken + left).saturating_sub(self.config.sessions + ending.count());
+        let mut idle: Vec<(Instant, usize)> = (0..self.sessions.len())
+            .filter(|&at| self.sessions[at].is_child())
+            .filter_map(|at| Some((self.sessions[at].idle_since()?, at)))
+            .collect();
+        idle.sort();
+        for (_, at) in idle.into_iter().take(wanted) {
+            self.sleep(at, "is idle and makes room for another");
+        }
+    }
+
+    /// It's a queued session's turn.
+    fn begin(&mut self, at: usize) -> Answer<()> {
+        if self.needs_worktree(at) {
+            let s = &self.sessions[at].record.session;
+            let (id, name) = (s.id.clone(), name_for(&s.name, &s.id));
+            let folder = self.original_folder(at);
+            let queue = self.queue.clone();
+            self.sessions[at].git = true;
+            std::thread::spawn(move || {
+                let made = make(&folder, &name);
+                let _ = queue.send(Message::Made(id, made));
+            });
+            return Ok(());
+        }
+        let known = self.launch(at)?;
+        self.hand_over(at, Some(known));
+        Ok(())
+    }
+
+    /// Its messages are kept, and go along with the next one.
+    fn could_not_start(&mut self, at: usize, why: &str) {
+        self.sessions[at].urgent = false;
+        self.set_state(at, State::Stopped);
+        let title = "The session could not start";
+        self.add(at, vec![Item::new(Kind::Error, title, why)]);
+        self.tell_parent(at, &format!("could not start: {why}"));
+    }
+
+    fn needs_worktree(&self, at: usize) -> bool {
+        let r = &self.sessions[at];
+        let made = r.record.worktree.as_ref();
+        r.record.session.role == Role::Delivery && !r.plain && made.is_none_or(|w| !w.path.is_dir())
+    }
+
+    /// The folder that was asked for, which a delivery's worktree is made from.
+    fn original_folder(&self, at: usize) -> PathBuf {
+        let record = &self.sessions[at].record;
+        let made = record.worktree.as_ref();
+        made.map_or(record.session.folder.clone(), Worktree::original)
+    }
+
+    fn worktree_made(&mut self, at: usize, made: Answer<Option<Worktree>>) {
+        let r = &mut self.sessions[at];
+        r.git = false;
+        match made {
+            Ok(Some(w)) => {
+                r.record.session.folder = w.folder.clone();
+                r.record.worktree = Some(w);
+                self.note(at, "has a worktree");
+                self.changed(at);
+            }
+            Ok(None) => r.plain = true,
+            Err(e) => {
+                self.note(at, "got no worktree");
+                if self.sessions[at].record.session.state == State::Queued {
+                    self.could_not_start(at, &e);
                 }
             }
+        }
+    }
+
+    /// Remove the worktrees of deliveries that are done, if their work is merged. One that isn't merged yet is tried
+    /// again the next time a delivery ends.
+    fn tidy(&mut self) {
+        for r in self.sessions.iter_mut().filter(|r| r.is_done()) {
+            let Some(w) = r.record.worktree.clone().filter(|w| w.path.is_dir()) else {
+                continue;
+            };
+            r.git = true;
+            let (id, queue) = (r.record.session.id.clone(), self.queue.clone());
+            std::thread::spawn(move || {
+                let _ = queue.send(Message::Removed(id, remove_if_merged(&w)));
+            });
         }
     }
 
@@ -259,6 +410,22 @@ impl Inner {
                     .with_token(&token)
                     .ok_or("There is no such session.".into());
                 let _ = reply.send(me.and_then(|me| self.tool(me, &call)));
+            }
+            Message::Made(id, made) => {
+                if let Ok(at) = self.find(&id) {
+                    self.worktree_made(at, made);
+                }
+            }
+            Message::Removed(id, removed) => {
+                if let Ok(at) = self.find(&id) {
+                    self.sessions[at].git = false;
+                    match removed {
+                        Ok(true) => self.note(at, "is merged, so its worktree is removed"),
+                        Ok(false) => {}
+                        // What git says can have the person's own words in it.
+                        Err(_) => self.note(at, "has a worktree that could not be removed"),
+                    }
+                }
             }
             Message::Output(id, number, output) => {
                 if let Ok(at) = self.find(&id)
@@ -296,6 +463,10 @@ impl Inner {
             } => {
                 let at = self.find(&session)?;
                 self.configure(at, setup, for_sessions)?;
+            }
+            Request::Repos { session, repos } => {
+                let at = self.find(&session)?;
+                self.set_repos(at, repos)?;
             }
             Request::Interrupt { session } => {
                 let at = self.find(&session)?;
@@ -378,38 +549,66 @@ impl Inner {
                 continue;
             }
             self.note(at, "goes on with a turn that was cut off");
-            self.sessions[at].record.resumed += 1;
-            self.save(at);
-            if let Err(e) = self.resume(at) {
-                self.add(
-                    at,
-                    vec![Item::new(Kind::Error, "The work could not go on", e)],
-                );
-            }
+            let r = &mut self.sessions[at];
+            (r.cut_off, r.urgent) = (true, !r.is_child());
+            self.set_state(at, State::Queued);
         }
     }
 
-    fn resume(&mut self, at: usize) -> Answer<()> {
-        let id = &self.sessions[at].record.session.id;
-        let transcript = transcript_in(&self.projects(), id);
-        let given = transcript.map(|t| messages_given(&t).unwrap_or_default());
-        self.launch(at)?;
-        let mut unseen = self.sessions[at].record.unanswered.clone();
-        if let Some(mut given) = given {
-            unseen.retain(|text| {
-                // A command is written down in another form, and must not run twice.
-                if text.starts_with('/') {
-                    return false;
-                }
-                let found = given.iter().rposition(|g| g == text);
-                found.map(|i| given.swap_remove(i)).is_none()
-            });
-            self.send(at, Kind::Report, CUT_OFF)?;
+    /// Give a process everything that waits for it. `known` is for one that was just started, and says whether
+    /// Claude has the conversation from before.
+    fn hand_over(&mut self, at: usize, known: Option<bool>) {
+        let r = &mut self.sessions[at];
+        r.urgent = false;
+        let waiting = std::mem::take(&mut r.waiting);
+        let mut texts = vec![];
+        if std::mem::take(&mut r.cut_off) {
+            let before = r.record.unanswered.len().saturating_sub(waiting.len());
+            texts = r.record.unanswered[..before].to_vec();
+            r.record.resumed += 1;
+            if known == Some(true) {
+                let transcript =
+                    transcript_in(&self.projects(), &self.sessions[at].record.session.id);
+                let mut given = transcript
+                    .and_then(|t| messages_given(&t).ok())
+                    .unwrap_or_default();
+                texts.retain(|text| {
+                    // A command is written down in another form, and must not run twice.
+                    if text.starts_with('/') {
+                        return false;
+                    }
+                    let found = given.iter().rposition(|g| g == text);
+                    found.map(|i| given.swap_remove(i)).is_none()
+                });
+                texts.insert(0, CUT_OFF.into());
+                self.add(at, vec![Item::new(Kind::Report, "", CUT_OFF)]);
+            }
+            self.save(at);
         }
-        // They are in the conversation already.
-        unseen.iter().for_each(|t| self.sessions[at].say(t));
-        self.set_state(at, State::Working);
-        Ok(())
+        texts.extend(waiting);
+        // It may have been stopped before it got its brief.
+        let brief = &self.sessions[at].record.brief;
+        if known == Some(false) && !brief.is_empty() && !texts.iter().any(|t| t.ends_with(brief)) {
+            texts.insert(0, self.brief_for(at));
+        }
+        texts.iter().for_each(|t| self.sessions[at].say(t));
+        if self.sessions[at].record.session.needs.is_empty() {
+            self.set_state(at, State::Working);
+        }
+    }
+
+    fn brief_for(&self, at: usize) -> String {
+        let record = &self.sessions[at].record;
+        let parent = record
+            .session
+            .parent
+            .as_ref()
+            .and_then(|p| self.find(p).ok());
+        let from = parent.map_or("", |p| &self.sessions[p].record.session.name);
+        format!(
+            "{MARK} Brief from the orchestrator {from}:\n\n{}",
+            record.brief
+        )
     }
 
     fn projects(&self) -> PathBuf {
@@ -469,12 +668,14 @@ impl Inner {
                 role: new.role,
                 parent: new.parent,
                 folder: new.folder,
+                repos: vec![],
                 setup: new.setup,
                 for_sessions: new.for_sessions,
                 actual: None,
                 state: State::Stopped,
                 needs: vec![],
             },
+            worktree: None,
             brief: new.brief,
             reports: vec![],
             in_turn: false,
@@ -498,26 +699,46 @@ impl Inner {
         if text.trim().is_empty() {
             return Err("There is nothing to send.".into());
         }
-        let ending = self.sessions[at]
-            .process
-            .as_ref()
-            .is_some_and(Process::is_stopping);
-        if ending {
-            self.sessions[at].waiting.push(text.into());
-        } else {
-            self.launch(at)?;
-            self.sessions[at].say(text);
+        if self.sessions[at].record.session.state == State::Terminal {
+            return Err("The session is open in a terminal.".into());
         }
+        let r = &mut self.sessions[at];
+        let running = r.process.as_ref().is_some_and(|p| !p.is_stopping());
+        r.urgent |= !running && (kind == Kind::User || !r.is_child());
+        let known =
+            if !running && r.urgent && r.process.is_none() && !r.git && !self.needs_worktree(at) {
+                // At once, so that the person hears of it if it can't be done.
+                Some(self.launch(at)?)
+            } else {
+                None
+            };
         let record = &mut self.sessions[at].record;
         record.in_turn = true;
-        if text != CUT_OFF {
-            record.unanswered.push(text.into());
-        }
+        record.unanswered.push(text.into());
+        self.sessions[at].waiting.push(text.into());
         self.save(at);
         self.add(at, vec![Item::new(kind, "", text)]);
-        if self.sessions[at].record.session.needs.is_empty() {
-            self.set_state(at, State::Working);
+        if running || known.is_some() {
+            self.hand_over(at, known);
+        } else {
+            self.set_state(at, State::Queued);
         }
+        Ok(())
+    }
+
+    /// The repositories besides its own folder.
+    fn set_repos(&mut self, at: usize, repos: Vec<PathBuf>) -> Answer<()> {
+        if self.sessions[at].is_child() {
+            return Err("Only an orchestrator has several repositories.".into());
+        }
+        if let Some(gone) = repos.iter().find(|f| !f.is_dir()) {
+            return Err(format!("There is no folder {}.", gone.display()));
+        }
+        let r = &mut self.sessions[at];
+        r.record.session.repos = repos;
+        // Claude Code only takes them when it starts.
+        r.outdated = r.process.is_some();
+        self.changed(at);
         Ok(())
     }
 
@@ -594,6 +815,7 @@ impl Inner {
         let r = &mut self.sessions[at];
         // Said to a session that was still ending, so nobody waits for it.
         r.waiting.clear();
+        (r.cut_off, r.urgent) = (false, false);
         if !self.quitting {
             // The person wants it to end. When the hub ends, the next one goes on.
             r.record.in_turn = false;
@@ -602,6 +824,9 @@ impl Inner {
         }
         let r = &mut self.sessions[at];
         if r.process.as_ref().is_none_or(Process::is_stopping) {
+            if r.record.session.state == State::Queued {
+                self.set_state(at, State::Stopped);
+            }
             return;
         }
         self.note(at, "asked to end");
@@ -613,15 +838,9 @@ impl Inner {
         process.expect("checked above").stop(TIME_TO_END);
     }
 
-    /// See to it that the session has a process.
-    fn launch(&mut self, at: usize) -> Answer<()> {
+    /// Start a process. True when Claude has the conversation from before.
+    fn launch(&mut self, at: usize) -> Answer<bool> {
         let r = &self.sessions[at];
-        if r.process.is_some() {
-            return Ok(());
-        }
-        if r.record.session.state == State::Terminal {
-            return Err("The session is open in a terminal.".into());
-        }
         if !r.record.session.folder.is_dir() {
             return Err(format!(
                 "The folder {} is gone.",
@@ -634,9 +853,12 @@ impl Inner {
         let settings = settings(self.tools.port, &r.token);
         let own = self.store.folder_of(&id);
         let (role_file, mcp_file) = (own.join("role.txt"), own.join("mcp.json"));
-        std::fs::write(&role_file, instructions(r.record.session.role))
-            .and_then(|()| std::fs::write(&mcp_file, settings.to_string()))
-            .map_err(|e| format!("The session's files could not be written: {e}"))?;
+        std::fs::write(
+            &role_file,
+            instructions(&r.record.session, r.record.worktree.is_some()),
+        )
+        .and_then(|()| std::fs::write(&mcp_file, settings.to_string()))
+        .map_err(|e| format!("The session's files could not be written: {e}"))?;
 
         let config = self.config.claude_config.as_ref();
         let resume = transcript_in(&self.projects(), &id).is_some();
@@ -646,6 +868,7 @@ impl Inner {
             resume,
             name: &r.record.session.name,
             folder: &r.record.session.folder,
+            more_folders: &r.record.session.repos,
             model: &r.record.session.setup.model,
             permission_mode: r.record.session.setup.mode.word(),
             role_file: &role_file,
@@ -670,10 +893,10 @@ impl Inner {
         let r = &mut self.sessions[at];
         r.number = number;
         r.process = Some(process);
-        (r.background, r.timer) = (0, false);
+        (r.background, r.timer, r.outdated) = (0, false, false);
         r.unsettled.clear();
         r.write(&json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}));
-        Ok(())
+        Ok(resume)
     }
 
     fn ended(&mut self, at: usize, why: &str) {
@@ -681,7 +904,9 @@ impl Inner {
         let asked_to = r.process.take().is_some_and(|p| p.is_stopping());
         r.live.clear();
         r.record.session.needs.clear();
-        r.record.session.state = State::Stopped;
+        // Something was said to it while it was ending.
+        let more = !r.waiting.is_empty();
+        r.record.session.state = if more { State::Queued } else { State::Stopped };
         self.changed(at);
         // The rest of `why` is the error output, which may quote the conversation.
         let how = why.lines().next().unwrap_or("");
@@ -695,20 +920,8 @@ impl Inner {
             self.add(at, vec![Item::new(Kind::Error, "Claude stopped", why)]);
             self.tell_parent(at, "stopped unexpectedly");
         }
-
-        let waiting = std::mem::take(&mut self.sessions[at].waiting);
-        if waiting.is_empty() {
-            return;
-        }
-        match self.launch(at) {
-            Ok(()) => {
-                waiting.iter().for_each(|t| self.sessions[at].say(t));
-                self.set_state(at, State::Working);
-            }
-            Err(e) => self.add(
-                at,
-                vec![Item::new(Kind::Error, "The message was not sent", e)],
-            ),
+        if self.sessions[at].is_done() && !self.quitting {
+            self.tidy();
         }
     }
 
@@ -918,10 +1131,17 @@ impl Inner {
         }
         let mine = self.sessions[me].record.session.clone();
         let folder = match folder {
-            "" => mine.folder,
+            "" => mine.folder.clone(),
             f if PathBuf::from(f).is_absolute() => f.into(),
             _ => return Err("Give the folder's full path.".into()),
         };
+        let mut allowed = std::iter::once(&mine.folder).chain(&mine.repos);
+        if !allowed.any(|a| is_inside(&folder, a)) {
+            return Err(format!(
+                "The person hasn't given you the folder {}. Ask them to add it.",
+                folder.display()
+            ));
+        }
         let mut setup = mine.for_sessions.unwrap_or(mine.setup);
         if !arg("model").is_empty() {
             setup.model = arg("model").into();
@@ -947,11 +1167,16 @@ impl Inner {
             brief: brief.into(),
         })?;
         let at = self.find(&id)?;
-        let text = format!(
-            "{MARK} Brief from the orchestrator {}:\n\n{brief}",
-            mine.name
-        );
+        let text = self.brief_for(at);
         self.send(at, Kind::Report, &text)?;
+        self.fill_slots();
+        if self.sessions[at].can_start() {
+            return Ok(format!(
+                "{name} waits for its turn, since {} sessions run already. It starts by itself. Its reports will \
+                 arrive as messages, so end your turn instead of waiting.",
+                self.config.sessions
+            ));
+        }
         Ok(format!(
             "Started {name}. Its reports will arrive as messages, so end your turn instead of waiting."
         ))
@@ -1037,10 +1262,13 @@ impl Inner {
         // Messages that came during the turn and get one of their own.
         let queued = v["queued_turn_count"].as_u64().unwrap_or(0) as usize;
         if !self.quitting {
+            let waiting = self.sessions[at].waiting.len();
             let record = &mut self.sessions[at].record;
-            let answered = record.unanswered.len().saturating_sub(queued);
+            // Those that wait for the next process haven't been seen by this one.
+            let left = queued + waiting;
+            let answered = record.unanswered.len().saturating_sub(left);
             record.unanswered.drain(..answered);
-            record.in_turn = queued > 0;
+            record.in_turn = left > 0;
             if v["is_error"] != true {
                 record.resumed = 0;
             }
@@ -1093,6 +1321,11 @@ impl Run {
             unsettled: vec![],
             number: 0,
             waiting: vec![],
+            cut_off: false,
+            urgent: false,
+            git: false,
+            plain: false,
+            outdated: false,
         }
     }
 
@@ -1102,6 +1335,29 @@ impl Run {
             items: self.items.clone(),
             live: self.live.clone(),
         }
+    }
+
+    /// Started by an orchestrator, or at least not one itself.
+    fn is_child(&self) -> bool {
+        self.record.session.role != Role::Orchestrator
+    }
+
+    fn can_start(&self) -> bool {
+        self.record.session.state == State::Queued && self.process.is_none() && !self.git
+    }
+
+    fn takes_slot(&self) -> bool {
+        let starting = self.git && self.record.session.state == State::Queued;
+        self.is_child() && (self.process.is_some() || starting)
+    }
+
+    /// Said so itself, and nothing is under way.
+    fn is_done(&self) -> bool {
+        let last = self.record.reports.last();
+        let quiet = self.process.is_none() && !self.git;
+        quiet
+            && self.record.session.state == State::Stopped
+            && last.is_some_and(|r| r.kind == "DONE")
     }
 
     /// Since when nothing would be lost if its process ended. `None` when something would, or there is none.
@@ -1133,6 +1389,14 @@ impl Run {
 
     fn say(&self, text: &str) {
         self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
+    }
+}
+
+/// Whether a folder is `outer` or somewhere in it, however the two are written.
+fn is_inside(folder: &Path, outer: &Path) -> bool {
+    match (folder.canonicalize(), outer.canonicalize()) {
+        (Ok(f), Ok(o)) => f.starts_with(o),
+        _ => false,
     }
 }
 

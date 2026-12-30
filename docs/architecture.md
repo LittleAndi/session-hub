@@ -28,6 +28,12 @@ Everything is in `%LOCALAPPDATA%\SessionHub`. Each session has a folder under `s
 
 A record says when a turn is under way and which messages came since the last finished one. After a restart the hub goes on with such turns: it tells Claude what happened, and sends again what Claude's transcript shows it never got. After three tries in a row without a finished turn it leaves the session to the person. An orchestrator is told when one of its sessions fails, since such a session sends no report.
 
+A session that has nothing to do for ten minutes has its process ended, and the next message resumes it. One with a command running in the background or a timer set is left alone, since both live in the process.
+
+One limit (four) covers the processes of all sessions that orchestrators have started. Beyond it a session is `queued`, and idle ones are ended to make room. Orchestrators, and sessions that the person writes to, don't wait.
+
+A delivery gets a git worktree in `.claude/worktrees` of the repository, on the newest commit of the default branch, before its process starts. Without one it doesn't start, so it never works in the person's checkout. A folder that isn't in a repository is used as it is. The worktree is removed when the session has reported `DONE`, its process has ended, and merging what it holds into the default branch would change nothing, which also recognizes a squash merge. Anything uncommitted keeps it. If the session is woken later, it gets a new one in the same place, since Claude Code finds a conversation by its folder.
+
 `hub.log` names sessions by the start of their id. Their names are the person's words, and error output may quote the conversation.
 
 ## What the trial taught us

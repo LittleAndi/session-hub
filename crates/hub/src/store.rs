@@ -1,6 +1,7 @@
 //! What the hub keeps on disk: a folder per session, with its record and its conversation as shown.
 //!
 //! A session that can't be read is left alone and doesn't take the others with it.
+use crate::worktree::Worktree;
 use hub_core::conversation::Item;
 use hub_core::session::Session;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,9 @@ pub struct Record {
     pub created: u64,
     #[serde(flatten)]
     pub session: Session,
+    /// A delivery's own, once it has been made. It may have been removed again.
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
     #[serde(default)]
     pub brief: String,
     #[serde(default)]
@@ -174,6 +178,7 @@ mod tests {
                 role: Role::Delivery,
                 parent: Some("p".into()),
                 folder: "C:\\Workspace\\min mapp".into(),
+                repos: vec![],
                 setup: Setup {
                     model: "sonnet".into(),
                     mode: Mode::Auto,
@@ -183,6 +188,7 @@ mod tests {
                 state: State::Working,
                 needs: vec![],
             },
+            worktree: None,
             brief: "Do it\nwell".into(),
             reports: vec![Report {
                 kind: "DONE".into(),

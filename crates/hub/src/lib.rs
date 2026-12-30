@@ -9,3 +9,4 @@ mod roles;
 pub mod server;
 pub mod store;
 mod tools;
+pub mod worktree;
