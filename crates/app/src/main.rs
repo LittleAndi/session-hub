@@ -108,6 +108,9 @@ fn show_samples(name: Option<String>) -> Result<(), Box<dyn Error>> {
     Window::open(&app, Box::new(nobody));
     later(move |w| {
         w.event(Event::Connected);
+        w.event(Event::Update(Update::Account {
+            account: samples::account(),
+        }));
         for s in samples::samples() {
             if !s.writing.is_empty() {
                 write_slowly(s.session.id.clone(), s.writing);

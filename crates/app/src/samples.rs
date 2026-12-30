@@ -1,4 +1,5 @@
 //! Made-up conversations for looking at the window without Claude Code. `session-hub --samples` shows them.
+use hub_core::account::{Account, Limit, Window};
 use hub_core::commands::Command;
 use hub_core::conversation::{Item, Kind, describe_tool};
 use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State};
@@ -9,6 +10,20 @@ pub struct Sample {
     pub items: Vec<Item>,
     /// What Claude is writing just now.
     pub writing: &'static str,
+}
+
+pub fn account() -> Account {
+    let limit = |window, used| Limit {
+        window,
+        used,
+        resets: None,
+    };
+    Account {
+        email: Some("person@example.com".into()),
+        plan: Some("team".into()),
+        limits: vec![limit(Window::FiveHours, 43.0), limit(Window::Week, 12.0)],
+        beyond: false,
+    }
 }
 
 /// Items in the long conversation, which shows whether the window stays quick.

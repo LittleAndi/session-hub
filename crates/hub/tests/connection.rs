@@ -85,7 +85,7 @@ impl Window {
                     self.live.clear();
                 }
                 Event::Update(Update::Live { more, .. }) => self.live += more,
-                Event::Update(Update::Commands { .. }) => {}
+                Event::Update(Update::Commands { .. } | Update::Account { .. }) => {}
             }
             if done(self, &e) {
                 return;

@@ -7,6 +7,7 @@ use crate::needs::Questions;
 use crate::rows::Conversation;
 use crate::{App, Light, NeedView, SessionRow, Setup as SetupView, link, needs, words};
 use hub::client::Event;
+use hub_core::account::{Account, Window as Period};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Mode, Role, Session, Setup, State, Update};
 use hub_core::wire::{Answer, NewSession, Outcome, Request};
@@ -15,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Done = Box<dyn FnOnce(Outcome) + Send>;
 /// Asks the hub for something. The answer may come on any thread, also before this returns.
@@ -40,6 +41,7 @@ pub struct Window {
     /// Orchestrators whose sessions are hidden in the list, and `PUT_AWAY` for its place in the list.
     folded: HashSet<String>,
     list: Rc<VecModel<SessionRow>>,
+    account: Account,
     /// What the person has picked in questions that aren't answered yet, by the need's id.
     questions: HashMap<String, Questions>,
     menu: Menu,
@@ -66,6 +68,7 @@ impl Window {
             drafts: HashMap::new(),
             folded: HashSet::from([PUT_AWAY.into()]),
             list,
+            account: Account::default(),
             questions: HashMap::new(),
             menu: Menu::default(),
         };
@@ -182,11 +185,37 @@ impl Window {
                 self.entries[at].conversation.write(&more);
                 self.grew(&id);
             }
+            Update::Account { account } => {
+                self.account = account;
+                self.show_account();
+            }
             Update::Commands { id, all } => {
                 self.menu.learn(id, all);
                 self.show_menu();
             }
         }
+    }
+
+    fn show_account(&self) {
+        let app = self.app.unwrap();
+        app.set_account(account_in_words(&self.account, SystemTime::now()).into());
+        app.set_signed_in_as(self.account.email.clone().unwrap_or_default().into());
+        let with_key = |e: &&Entry| {
+            let actual = e.session.actual.as_ref();
+            e.session.state != State::Stopped && actual.is_some_and(|a| a.key.is_some())
+        };
+        let warning = match self.entries.iter().find(with_key) {
+            Some(e) => format!(
+                "{} runs on an API key and not on the subscription, so it costs extra. The key comes from Claude \
+                 Code's own settings.",
+                e.session.name
+            ),
+            None if self.account.beyond => {
+                "The plan is used up, and what the sessions do now costs extra.".into()
+            }
+            None => String::new(),
+        };
+        app.set_costs(warning.into());
     }
 
     fn find(&self, id: &str) -> Option<usize> {
@@ -435,6 +464,7 @@ impl Window {
     }
 
     fn show_list(&mut self) {
+        self.show_account();
         let rows = list(&self.entries, &self.folded);
         // Only what differs, so that the list isn't drawn again for every change in some conversation.
         for (at, row) in rows.iter().enumerate() {
@@ -594,6 +624,37 @@ fn setup(v: &SetupView) -> Setup {
         // The window only has the hub's own words, and this is the one that asks.
         mode: mode.unwrap_or(Mode::Manual),
     }
+}
+
+/// `Team plan · 5 hours 43%, 2 h left · week 12%`
+fn account_in_words(a: &Account, now: SystemTime) -> String {
+    let mut parts = vec![];
+    if let Some(plan) = &a.plan {
+        let mut plan = plan.clone();
+        if let Some(first) = plan.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        parts.push(format!("{plan} plan"));
+    }
+    let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for l in &a.limits {
+        let window = match l.window {
+            Period::FiveHours => "5 hours",
+            Period::Week => "week",
+        };
+        let left = l.resets.filter(|_| l.window == Period::FiveHours);
+        let left = match left
+            .and_then(|r| r.checked_sub(now))
+            .map(|s| s.div_ceil(60))
+        {
+            Some(minutes) if minutes < 60 => format!(", {minutes} min left"),
+            Some(minutes) => format!(", {} h left", minutes.div_ceil(60)),
+            None => String::new(),
+        };
+        // A line isn't broken inside one of them.
+        parts.push(format!("{window}\u{a0}{:.0}%{left}", l.used));
+    }
+    parts.join(" · ")
 }
 
 /// What Claude Code says that it runs with, and before it has said so what was chosen.
@@ -771,6 +832,29 @@ mod tests {
         let rows = list(&all, &folded);
         assert_eq!(rows[0].light, Light::Waiting);
         assert!(rows.iter().all(|r| r.name != "1412-gift-cards"));
+    }
+
+    #[test]
+    fn the_account_in_a_line() {
+        let limit = |window, used, resets| hub_core::account::Limit {
+            window,
+            used,
+            resets,
+        };
+        let mut a = Account::default();
+        let words = |a: &Account| account_in_words(a, UNIX_EPOCH + Duration::from_secs(1000));
+        assert_eq!(words(&a), "");
+        a.plan = Some("team".into());
+        a.limits = vec![
+            limit(Period::FiveHours, 43.4, Some(1000 + 3700)),
+            limit(Period::Week, 12.0, Some(99_999)),
+        ];
+        assert_eq!(
+            words(&a),
+            "Team plan · 5 hours\u{a0}43%, 2 h left · week\u{a0}12%"
+        );
+        a.limits = vec![limit(Period::FiveHours, 99.0, Some(1090))];
+        assert_eq!(words(&a), "Team plan · 5 hours\u{a0}99%, 2 min left");
     }
 
     #[test]

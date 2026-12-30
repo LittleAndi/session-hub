@@ -13,6 +13,11 @@ export component App inherits Window {
     in property <bool> claude-missing;
     in property <bool> connected;
 
+    // What the sessions run on, and a warning when it costs extra.
+    in property <string> account;
+    in property <string> signed-in-as;
+    in property <string> costs;
+
     // The list on the left.
     in property <[SessionRow]> sessions;
     in property <string> selected;
@@ -96,12 +101,28 @@ export component App inherits Window {
                 font-size: 13px;
             }
         }
+        if root.costs != "": Rectangle {
+            background: Look.removed;
+            HorizontalLayout {
+                padding: 7px;
+                Text {
+                    text: root.costs;
+                    color: Look.text;
+                    font-size: 13px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
         HorizontalLayout {
             vertical-stretch: 1;
             SessionList {
                 width: 270px;
                 sessions: root.sessions;
                 selected: root.selected;
+                account: root.account;
+                signed-in-as: root.signed-in-as;
                 choose(id) => { root.making = false; root.choose(id); input.focus(); }
                 new => { root.begin-new(); }
                 fold(id) => { root.fold(id); }

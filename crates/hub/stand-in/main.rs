@@ -11,11 +11,14 @@
 //! | `background` | starts a command that runs on for a second after the turn |
 //! | `slow` | writes 200 words, 20 ms apart |
 //! | `fail` | a turn that the API refused |
+//! | `beyond` | the plan is used up, and it goes on at extra cost |
 //! | `die` | ends in the middle of the turn, with something on stderr |
 //! | `call` | uses one of the hub's tools: `call report {"kind":"DONE",…}` |
 //! | `count` | says how many messages the person has sent in the whole conversation |
 //!
 //! In a message that the hub passes on, the first word after the heading counts.
+//!
+//! With a file `api-key` in Claude Code's folder it says that it runs on a key, as with a key helper in the settings.
 //!
 //! Anything else is answered with `You said: …`.
 use hub_core::claude::{projects_dir, transcript_in};
@@ -137,8 +140,14 @@ impl Claude {
                 {"name":"compact","description":"Free up context","argumentHint":"<instructions>","builtin":true},
                 {"name":"clear","description":"Start a new session","argumentHint":"[name]","aliases":["reset","new"],"builtin":true},
                 {"name":"tidy","description":"A skill of the person's own","argumentHint":""}],
+                "account":{"email":"person@example.com","subscriptionType":"team","tokenSource":"claude.ai"},
                 "pid":std::process::id(),"claude_code_version":"2.1.358"}),
             "interrupt" => json!({"still_queued":[]}),
+            "get_usage" => {
+                json!({"subscription_type":"team","rate_limits_available":true,"rate_limits":{
+                "five_hour":{"utilization":43,"resets_at":"2126-12-30T19:00:00Z"},
+                "seven_day":{"utilization":12,"resets_at":"2126-12-30T19:00:00Z"}}})
+            }
             "set_model" if q["model"] == "nonsense" => {
                 self.out(json!({"type":"control_response","response":
                     {"subtype":"error","request_id":v["request_id"],"error":"Unable to validate model"}}));
@@ -176,12 +185,17 @@ impl Claude {
 
     fn turn(&mut self, text: &str) {
         self.keep(json!({"type":"user","message":{"role":"user","content":text}}));
-        let key = std::env::var_os("ANTHROPIC_API_KEY").is_some();
+        let helper = projects_dir().with_file_name("api-key").exists();
+        let key = match std::env::var_os("ANTHROPIC_API_KEY") {
+            Some(_) => "ANTHROPIC_API_KEY",
+            None if helper => "apiKeyHelper",
+            None => "none",
+        };
         self.out(json!({"type":"system","subtype":"init",
             "cwd":std::env::current_dir().unwrap_or_default(),"tools":["Bash","Read","AskUserQuestion"],
             "mcp_servers":[{"name":"hub","status":"connected"}],"model":self.model,
             "permissionMode":self.mode(),
-            "apiKeySource":if key { "ANTHROPIC_API_KEY" } else { "none" },"claude_code_version":"2.1.358"}));
+            "apiKeySource":key,"claude_code_version":"2.1.358"}));
 
         let body = match text.split_once("\n\n") {
             Some((head, body)) if head.starts_with("[hub]") => body,
@@ -200,6 +214,11 @@ impl Claude {
                     "error":"unknown","is_api_error_message":true,"api_error_status":400}));
                 // Claude Code calls this a success with `is_error` set.
                 return self.result(json!({"subtype":"success","is_error":true,"result":why,"terminal_reason":"api_error"}));
+            }
+            "beyond" => {
+                self.out(json!({"type":"rate_limit_event","rate_limit_info":
+                    {"status":"allowed","rateLimitType":"overage","isUsingOverage":true}}));
+                self.say_all("I go on.")
             }
             "die" => {
                 self.stream("I was about to");

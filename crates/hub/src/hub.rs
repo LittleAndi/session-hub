@@ -9,6 +9,7 @@ use crate::roles::{MARK, instructions};
 use crate::store::{KINDS, Record, Report, Store, VERSION};
 use crate::tools::{Call, Desk, Tools, settings};
 use crate::worktree::{Worktree, make, name_for, remove_if_merged};
+use hub_core::account::{Account, api_key};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::commands::{Command, commands_of};
 use hub_core::conversation::{Item, Kind, items_of};
@@ -75,6 +76,10 @@ fact finished, just say so.";
 
 /// The id of the request that every process begins with.
 const INIT: &str = "init";
+/// The id of a request for how much of the subscription is used.
+const USAGE: &str = "usage";
+/// How often to ask for that. It only happens when a session has done something.
+const USAGE_AGE: Duration = Duration::from_secs(5 * 60);
 
 /// What went wrong, in words for the person.
 type Answer<T> = Result<T, String>;
@@ -141,6 +146,8 @@ impl Hub {
             windows: vec![],
             processes: 0,
             quitting: false,
+            account: Account::default(),
+            usage_asked: None,
             tools,
             lock,
         };
@@ -188,6 +195,8 @@ struct Inner {
     /// How many processes have been started, to tell them apart.
     processes: u64,
     quitting: bool,
+    account: Account,
+    usage_asked: Option<Instant>,
     tools: Tools,
     lock: File,
 }
@@ -406,7 +415,10 @@ impl Inner {
             Message::Subscribe(mut window) => {
                 let commands = self.sessions.iter().filter(|r| !r.commands.is_empty());
                 let mut commands = commands.map(Run::told_commands);
-                if self.sessions.iter().all(|r| window(&r.whole())) && commands.all(|c| window(&c))
+                let account = self.account.clone();
+                if (account == Account::default() || window(&Update::Account { account }))
+                    && self.sessions.iter().all(|r| window(&r.whole()))
+                    && commands.all(|c| window(&c))
                 {
                     self.windows.push(window);
                 }
@@ -880,6 +892,26 @@ impl Inner {
         Ok(())
     }
 
+    fn learn_account(&mut self, learn: impl FnOnce(&mut Account)) {
+        let before = self.account.clone();
+        learn(&mut self.account);
+        if self.account != before {
+            let account = self.account.clone();
+            self.tell(&Update::Account { account });
+        }
+    }
+
+    fn ask_usage(&mut self, at: usize) {
+        if self.usage_asked.is_some_and(|t| t.elapsed() < USAGE_AGE) {
+            return;
+        }
+        self.usage_asked = Some(Instant::now());
+        // Without the last part it would read through every conversation of the week.
+        let request = json!({"subtype":"get_usage","skip_behaviors":true});
+        self.sessions[at]
+            .write(&json!({"type":"control_request","request_id":USAGE,"request":request}));
+    }
+
     fn learn_commands(&mut self, at: usize, answer: &Value) {
         let all = commands_of(answer);
         if all.is_empty() || all == self.sessions[at].commands {
@@ -899,7 +931,12 @@ impl Inner {
 
     fn setting_answered(&mut self, at: usize, response: &Value) {
         if response["request_id"] == INIT {
-            return self.learn_commands(at, &response["response"]);
+            self.learn_account(|a| a.signed_in(&response["response"]));
+            self.learn_commands(at, &response["response"]);
+            return self.ask_usage(at);
+        }
+        if response["request_id"] == USAGE {
+            return self.learn_account(|a| a.used(&response["response"]));
         }
         let r = &mut self.sessions[at];
         let place = r
@@ -933,6 +970,9 @@ impl Inner {
         if let Some(mode) = v["permissionMode"].as_str() {
             let manual = mode == "default";
             actual.mode = if manual { Mode::Manual.word() } else { mode }.into();
+        }
+        if v["subtype"] == "init" {
+            actual.key = api_key(v);
         }
         if session.actual.as_ref() != Some(&actual) {
             session.actual = Some(actual);
@@ -1113,7 +1153,11 @@ impl Inner {
                 }
                 self.changed(at);
             }
-            "result" => self.turn_ended(at, v),
+            "rate_limit_event" => self.learn_account(|a| a.told(&v["rate_limit_info"])),
+            "result" => {
+                self.turn_ended(at, v);
+                self.ask_usage(at);
+            }
             _ => {}
         }
     }

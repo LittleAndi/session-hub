@@ -80,6 +80,8 @@ export component SessionList inherits Rectangle {
     callback choose(id: string);
     callback fold(id: string);
     callback new();
+    in property <string> account;
+    in property <string> signed-in-as;
     background: Look.side;
 
     VerticalLayout {
@@ -96,6 +98,12 @@ export component SessionList inherits Rectangle {
         HorizontalLayout {
             padding: 10px;
             Button { text: "New orchestrator"; clicked => { root.new(); } }
+        }
+        if root.account != "": VerticalLayout {
+            padding: 12px;
+            padding-top: 0px;
+            Text { text: root.account; color: Look.dim; font-size: 11px; wrap: word-wrap; }
+            if root.signed-in-as != "": Text { text: root.signed-in-as; color: Look.dim; font-size: 11px; overflow: elide; }
         }
     }
 }

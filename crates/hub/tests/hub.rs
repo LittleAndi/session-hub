@@ -3,6 +3,7 @@ mod common;
 
 use common::{Folder, STAND_IN};
 use hub::hub::{Config, Hub, IDLE, SESSIONS, StartError};
+use hub_core::account::Account;
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 use hub_core::wire::{Answer, NewSession, Request};
@@ -109,6 +110,7 @@ impl Window {
             }
             Update::Whole { .. } => false,
             Update::Changed { session } => session.name == only,
+            Update::Account { .. } => false,
             Update::Items { id, .. } | Update::Live { id, .. } | Update::Commands { id, .. } => {
                 self.ids.contains(id)
             }
@@ -140,7 +142,7 @@ impl Window {
                     self.live.clear();
                 }
                 Update::Live { more, .. } => self.live += &more,
-                Update::Commands { .. } => {}
+                Update::Commands { .. } | Update::Account { .. } => {}
             }
         }
     }
@@ -773,9 +775,9 @@ fn an_orchestrator_cannot_give_more_freedom_than_the_person_did() {
 
 /// Every session as a window that has just opened gets it.
 fn all(hub: &Hub, sessions: usize) -> Vec<Update> {
-    let updates = updates(hub);
-    let next = || updates.recv_timeout(Duration::from_secs(20)).unwrap();
-    (0..sessions).map(|_| next()).collect()
+    let updates = updates(hub).into_iter();
+    let whole = updates.filter(|u| matches!(u, Update::Whole { .. }));
+    whole.take(sessions).collect()
 }
 
 #[test]
@@ -1097,7 +1099,7 @@ fn four_orchestrators_share_one_limit_without_mixing() {
                     assert!(heard.insert(i.text.clone()), "twice: {}", i.text);
                 }
             }
-            Update::Live { .. } | Update::Commands { .. } => {}
+            Update::Live { .. } | Update::Commands { .. } | Update::Account { .. } => {}
         }
     }
     assert!(waited);
@@ -1391,5 +1393,37 @@ fn an_orchestrator_cannot_approve_its_own_plan() {
     // The person may give their go in words, which only the orchestrator can judge.
     send(&hub, &id, &going).unwrap();
     window.until("saved", said("The plan is saved"));
+    quit(&hub);
+}
+
+#[test]
+fn it_shows_what_the_sessions_run_on() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let all = updates(&hub);
+    let until = |what: &str, wanted: &dyn Fn(&Account) -> bool| loop {
+        let u = all.recv_timeout(Duration::from_secs(20)).expect(what);
+        if let Update::Account { account } = u
+            && wanted(&account)
+        {
+            return account;
+        }
+    };
+    send(&hub, &id, "beyond").unwrap();
+    until("everything", &|a| {
+        a.plan.as_deref() == Some("team") && a.limits.len() == 2 && a.beyond
+    });
+    // A window that comes later is told as well.
+    let first = updates(&hub).recv().unwrap();
+    assert!(matches!(first, Update::Account { account } if account.beyond));
+
+    let key = || session(&hub, "Beställningar").actual.unwrap().key;
+    assert_eq!(key(), None);
+    std::fs::write(folder.0.join("claude").join("api-key"), "").unwrap();
+    let mut window = Window::on(&hub);
+    send(&hub, &id, "hello").unwrap();
+    window.until_said("You said: hello");
+    assert_eq!(key().as_deref(), Some("apiKeyHelper"));
     quit(&hub);
 }

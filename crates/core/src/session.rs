@@ -1,4 +1,5 @@
 //! What the window needs to know about a session, apart from its conversation.
+use crate::account::Account;
 use crate::commands::Command;
 use crate::conversation::Item;
 use crate::plan::Plan;
@@ -71,6 +72,9 @@ pub struct Setup {
 pub struct Actual {
     pub model: String,
     pub mode: String,
+    /// Where its API key comes from, if it runs on one instead of the subscription. That costs extra.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,6 +153,8 @@ pub enum Update {
     Items { id: String, items: Vec<Item> },
     /// More of the text that Claude is writing.
     Live { id: String, more: String },
+    /// The same for all sessions. Not told before one has had a process since the hub started.
+    Account { account: Account },
     /// What can be written after a `/`. Not told before the session has had a process.
     Commands { id: String, all: Vec<Command> },
 }

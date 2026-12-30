@@ -53,6 +53,8 @@ These cost time to find. Keep them in mind when writing the real version.
 - An interrupt during a permission request withdraws it with `control_cancel_request`. The turn then ends as `error_during_execution`, with a diagnostic for its error text that isn't meant for people.
 - The answer to `initialize` lists the commands and skills that work with `-p`, before any message and without using tokens. They differ between folders, so the hub keeps them per session.
 - `set_model` and `set_permission_mode` control requests change a running session.
+- `get_usage` with `skip_behaviors` tells how much of the plan is used. Without it, Claude Code reads through a week of conversations first.
+- `apiKeySource` in a turn's first line says if a session runs on a key. `rate_limit_event` says if it runs beyond the plan.
 
 **Windows**
 - Each copy of a socket keeps its own read timeout. Clear it on the copy that reads, or the hub goes deaf after a few seconds.
