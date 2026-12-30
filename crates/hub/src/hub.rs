@@ -17,13 +17,16 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// How long a session gets to end by itself. Claude Code saves its transcript meanwhile.
 const TIME_TO_END: Duration = Duration::from_secs(8);
+
+/// A process holds about 250 MB on Windows, and starting it again takes a few seconds.
+pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// After this many tries a turn that never finishes is left to the person.
 const TRIES: u32 = 3;
@@ -35,6 +38,8 @@ pub struct Config {
     pub claude: Option<PathBuf>,
     /// Another folder than `~/.claude`, for tests.
     pub claude_config: Option<PathBuf>,
+    /// How long a session may do nothing before its process is ended to free the memory.
+    pub idle: Duration,
 }
 
 #[derive(Debug)]
@@ -179,6 +184,12 @@ struct Run {
     /// What Claude is writing. It becomes an item when it is whole.
     live: String,
     process: Option<Process>,
+    /// Since when the process has had nothing to do.
+    quiet_since: Instant,
+    /// Commands and the like that run on in the process between turns.
+    background: usize,
+    /// It has set itself a timer, which only lives in the process.
+    timer: bool,
     /// The number of the last process.
     number: u64,
     /// Messages for the next process, while the last one is ending. Two must never write one conversation.
@@ -187,8 +198,16 @@ struct Run {
 
 impl Inner {
     fn run(&mut self, messages: &Receiver<Message>) {
-        while let Ok(m) = messages.recv() {
-            self.handle(m);
+        loop {
+            let message = match self.next_sleep() {
+                None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())),
+            };
+            match message {
+                Ok(m) => self.handle(m),
+                Err(RecvTimeoutError::Timeout) => self.put_to_sleep(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
             if self.quitting && self.sessions.iter().all(|r| r.process.is_none()) {
                 break;
             }
@@ -196,6 +215,25 @@ impl Inner {
         self.log.note("hub ended");
         // Closing the file isn't enough where a process that is just being started has a copy of it.
         let _ = self.lock.unlock();
+    }
+
+    /// When the next idle session is due to have its process ended.
+    fn next_sleep(&self) -> Option<Instant> {
+        let since = self.sessions.iter().filter_map(Run::idle_since);
+        since.min().map(|s| s + self.config.idle)
+    }
+
+    /// The conversation goes on in a new process at the next message.
+    fn put_to_sleep(&mut self) {
+        for at in 0..self.sessions.len() {
+            let since = self.sessions[at].idle_since();
+            if since.is_some_and(|s| s.elapsed() >= self.config.idle) {
+                self.note(at, "has been idle, so its process ends");
+                if let Some(p) = &mut self.sessions[at].process {
+                    p.stop(TIME_TO_END);
+                }
+            }
+        }
     }
 
     fn handle(&mut self, message: Message) {
@@ -370,6 +408,7 @@ impl Inner {
     }
 
     fn set_state(&mut self, at: usize, state: State) {
+        self.sessions[at].quiet_since = Instant::now();
         if self.sessions[at].record.session.state != state {
             self.sessions[at].record.session.state = state;
             self.changed(at);
@@ -554,6 +593,7 @@ impl Inner {
         let r = &mut self.sessions[at];
         r.number = number;
         r.process = Some(process);
+        (r.background, r.timer) = (0, false);
         r.write(&json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}));
         Ok(())
     }
@@ -603,6 +643,11 @@ impl Inner {
                 self.sessions[at].record.in_turn = true;
                 self.set_state(at, State::Working);
             }
+            "system" if v["subtype"] == "background_tasks_changed" => {
+                let r = &mut self.sessions[at];
+                r.background = v["tasks"].as_array().map_or(0, Vec::len);
+                r.quiet_since = Instant::now();
+            }
             "stream_event" if v["parent_tool_use_id"].is_null() => {
                 if let Some(more) = v["event"]["delta"]["text"].as_str() {
                     let r = &mut self.sessions[at];
@@ -614,7 +659,19 @@ impl Inner {
                     });
                 }
             }
-            "assistant" | "user" => self.add(at, items_of(v)),
+            "assistant" | "user" => {
+                let blocks = v["message"]["content"].as_array().into_iter().flatten();
+                for b in blocks.filter(|b| b["type"] == "tool_use") {
+                    match b["name"].as_str() {
+                        Some("ScheduleWakeup") => {
+                            self.sessions[at].timer = b["input"]["stop"] != true
+                        }
+                        Some("CronCreate") => self.sessions[at].timer = true,
+                        _ => {}
+                    }
+                }
+                self.add(at, items_of(v));
+            }
             "control_request" => self.request(at, v),
             "control_cancel_request" => {
                 let needs = &mut self.sessions[at].record.session.needs;
@@ -937,6 +994,9 @@ impl Run {
             items,
             live: String::new(),
             process: None,
+            quiet_since: Instant::now(),
+            background: 0,
+            timer: false,
             number: 0,
             waiting: vec![],
         }
@@ -948,6 +1008,13 @@ impl Run {
             items: self.items.clone(),
             live: self.live.clone(),
         }
+    }
+
+    /// Since when nothing would be lost if its process ended. `None` when something would, or there is none.
+    fn idle_since(&self) -> Option<Instant> {
+        let running = self.process.as_ref().is_some_and(|p| !p.is_stopping());
+        let idle = self.record.session.state == State::Idle && self.background == 0 && !self.timer;
+        (running && idle).then_some(self.quiet_since)
     }
 
     /// The end of the conversation, for its orchestrator.

@@ -3,7 +3,7 @@ mod common;
 
 use common::{Folder, STAND_IN};
 use hub::client::{Client, Event, Timing};
-use hub::hub::Config;
+use hub::hub::{Config, IDLE};
 use hub::server::Server;
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Role, State, Update};
@@ -20,6 +20,7 @@ fn start(folder: &Folder) -> Server {
         data: folder.0.join("data"),
         claude: Some(STAND_IN.into()),
         claude_config: Some(folder.0.join("claude")),
+        idle: IDLE,
     };
     Server::start(config).unwrap()
 }

@@ -2,7 +2,7 @@
 mod common;
 
 use common::{Folder, STAND_IN};
-use hub::hub::{Config, Hub, StartError};
+use hub::hub::{Config, Hub, IDLE, StartError};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Need, Role, State, Update};
 use hub_core::wire::{Answer, NewSession, Request};
@@ -46,6 +46,7 @@ fn config(folder: &Folder) -> Config {
         data: folder.0.join("data"),
         claude: Some(STAND_IN.into()),
         claude_config: Some(folder.0.join("claude")),
+        idle: IDLE,
     }
 }
 
@@ -770,6 +771,53 @@ fn work_that_was_cut_off_goes_on() {
         panic!("a window gets whole sessions first");
     };
     assert_eq!(session.state, State::Stopped);
+    quit(&hub);
+}
+
+#[test]
+fn an_idle_session_sleeps_and_wakes() {
+    let folder = Folder::new();
+    let idle = Duration::from_millis(300);
+    let hub = Hub::start(Config {
+        idle,
+        ..config(&folder)
+    })
+    .unwrap();
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "hello").unwrap();
+    window.until_said("You said: hello");
+    window.until("asleep", |w| w.state == State::Stopped);
+    send(&hub, &id, "count").unwrap();
+    window.until_said("You have sent 2 messages.");
+
+    // It stays while something it started is running, and while it waits for the person.
+    send(&hub, &id, "background").unwrap();
+    window.until_said("It runs in the background.");
+    let since = Instant::now();
+    window.until("asleep", |w| w.state == State::Stopped);
+    assert!(
+        since.elapsed() > Duration::from_millis(1200),
+        "{:?}",
+        since.elapsed()
+    );
+    send(&hub, &id, "permission").unwrap();
+    window.until("asked", |w| w.needs.len() == 1);
+    std::thread::sleep(3 * idle);
+    let need = window.needs[0].id.clone();
+    let (session, answer) = (id.clone(), Answer::Allow);
+    hub.ask(Request::Answer {
+        session,
+        need,
+        answer,
+    })
+    .unwrap();
+    window.until_said("The file is there.");
+    assert!(
+        window.items.iter().all(|i| i.kind != Kind::Error),
+        "{:#?}",
+        window.items
+    );
     quit(&hub);
 }
 

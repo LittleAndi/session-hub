@@ -8,6 +8,7 @@
 //! | `tool` | reads a file and says so |
 //! | `permission` | asks to run a command |
 //! | `question` | asks the person to choose |
+//! | `background` | starts a command that runs on for a second after the turn |
 //! | `slow` | writes 200 words, 20 ms apart |
 //! | `fail` | a turn that the API refused |
 //! | `die` | ends in the middle of the turn, with something on stderr |
@@ -176,6 +177,7 @@ impl Claude {
             "permission" => self.ask_permission(),
             "question" => self.ask_a_question(),
             "call" => self.use_the_hub(body),
+            "background" => self.leave_running(),
             "slow" => self.say(&"word ".repeat(200), Duration::from_millis(20)),
             "fail" => {
                 let why = "API Error: 400 This is what a refused request looks like";
@@ -215,6 +217,21 @@ impl Claude {
         let id = self.call("Read", json!({"file_path":"greeting.txt"}));
         self.returned(&id, "1\tHello\n2\t", false);
         self.say_all("It says **Hello**.")
+    }
+
+    fn leave_running(&mut self) -> Result<(), Cut> {
+        let input = json!({"command":"sleep 1","run_in_background":true});
+        let id = self.call("Bash", input);
+        let changed =
+            |tasks| json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks});
+        self.out(changed(json!([{"task_id":"b1","task_type":"local_bash"}])));
+        let end = changed(json!([])).to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            println!("{end}");
+        });
+        self.returned(&id, "Command running in background with ID: b1.", false);
+        self.say_all("It runs in the background.")
     }
 
     fn use_the_hub(&mut self, text: &str) -> Result<(), Cut> {
