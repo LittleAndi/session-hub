@@ -4,7 +4,7 @@ mod common;
 use common::{Folder, STAND_IN};
 use hub::hub::{Config, Hub, IDLE, StartError};
 use hub_core::conversation::{Item, Kind};
-use hub_core::session::{Need, Role, State, Update};
+use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 use hub_core::wire::{Answer, NewSession, Request};
 use serde_json::json;
 use std::io::{BufRead, BufReader};
@@ -58,8 +58,11 @@ fn session_in(folder: &Folder) -> NewSession {
         role: Role::Orchestrator,
         parent: None,
         folder: work,
-        model: "sonnet".into(),
-        permission_mode: "manual".into(),
+        setup: Setup {
+            model: "sonnet".into(),
+            mode: Mode::Manual,
+        },
+        for_sessions: None,
         brief: String::new(),
     }
 }
@@ -649,6 +652,113 @@ fn a_report_waits_for_an_orchestrator_that_cannot_be_reached() {
     let mut window = Window::on_only(&hub, "Beställningar");
     send(&hub, &id, "hello").unwrap();
     window.until_said("You said: [hub] Automated report from session child: DONE: Found it");
+    quit(&hub);
+}
+
+fn setup(model: &str, mode: Mode) -> Setup {
+    let model = model.into();
+    Setup { model, mode }
+}
+
+/// Until a session with this name is as wanted.
+fn until_session(updates: &Receiver<Update>, name: &str, wanted: impl Fn(&Session) -> bool) {
+    loop {
+        let u = updates
+            .recv_timeout(Duration::from_secs(20))
+            .expect("never as wanted");
+        if let Update::Whole { session, .. } | Update::Changed { session } = u
+            && session.name == name
+            && wanted(&session)
+        {
+            return;
+        }
+    }
+}
+
+#[test]
+fn mode_and_model_can_be_changed() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let seen = updates(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let configure = |setup| {
+        let (session, for_sessions) = (id.clone(), None);
+        hub.ask(Request::Configure {
+            session,
+            setup,
+            for_sessions,
+        })
+    };
+    let runs = |model: &'static str, mode: &'static str| {
+        move |s: &Session| {
+            s.actual
+                .as_ref()
+                .is_some_and(|a| a.model == model && a.mode == mode)
+        }
+    };
+    // Before there is a process, and while there is one.
+    configure(setup("opus", Mode::Plan)).unwrap();
+    send(&hub, &id, "hello").unwrap();
+    until_session(&seen, "Beställningar", runs("opus", "plan"));
+    configure(setup("haiku", Mode::Auto)).unwrap();
+    until_session(&seen, "Beställningar", runs("opus", "auto"));
+    send(&hub, &id, "hello").unwrap();
+    until_session(&seen, "Beställningar", runs("haiku", "auto"));
+
+    assert!(configure(setup("--bare", Mode::Auto)).is_err());
+    let mut window = Window::on(&hub);
+    configure(setup("nonsense", Mode::Auto)).unwrap();
+    window.until("refused", |w| {
+        w.items
+            .last()
+            .is_some_and(|i| i.title == "The setting was not changed")
+    });
+    let after = updates(&hub);
+    until_session(&after, "Beställningar", |s| {
+        s.setup == setup("haiku", Mode::Auto)
+    });
+    quit(&hub);
+}
+
+#[test]
+fn an_orchestrator_cannot_give_more_freedom_than_the_person_did() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let new = NewSession {
+        for_sessions: Some(setup("opus", Mode::AcceptEdits)),
+        ..session_in(&folder)
+    };
+    let id = create(&hub, new).unwrap();
+    let seen = updates(&hub);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let start = |name: &str, more: serde_json::Value| {
+        let mut input = json!({"name":name,"role":"delivery","brief":"b"});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        call("start_session", input)
+    };
+    send(&hub, &id, &start("usual", json!({}))).unwrap();
+    until_session(&seen, "usual", |s| {
+        s.setup == setup("opus", Mode::AcceptEdits)
+    });
+    let less = json!({"permission_mode":"plan","model":"haiku"});
+    send(&hub, &id, &start("less", less)).unwrap();
+    until_session(&seen, "less", |s| s.setup == setup("haiku", Mode::Plan));
+    for (name, mode, answer) in [
+        ("more", "auto", "at most the mode acceptEdits"),
+        (
+            "all",
+            "bypassPermissions",
+            "is plan, manual, acceptEdits or auto",
+        ),
+    ] {
+        send(&hub, &id, &start(name, json!({"permission_mode":mode}))).unwrap();
+        window.until(answer, |w| {
+            w.items.last().is_some_and(|i| i.text.contains(answer))
+        });
+    }
     quit(&hub);
 }
 

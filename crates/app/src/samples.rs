@@ -1,6 +1,6 @@
 //! Made-up conversations for looking at the window without Claude Code. `session-hub --samples` shows them.
 use hub_core::conversation::{Item, Kind, describe_tool};
-use hub_core::session::{Need, Role, Session, State};
+use hub_core::session::{Mode, Need, Role, Session, Setup, State};
 use serde_json::{Value, json};
 
 pub struct Sample {
@@ -65,6 +65,13 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
         name: name.into(),
         role,
         parent: parent.map(Into::into),
+        folder: "C:\\Workspace\\webshop".into(),
+        setup: Setup {
+            model: "sonnet".into(),
+            mode: Mode::Manual,
+        },
+        for_sessions: None,
+        actual: None,
         state,
         needs: vec![],
     };

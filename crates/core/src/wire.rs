@@ -2,7 +2,7 @@
 //!
 //! The window's first line is the token from `hub.json`. The hub answers `Hello`, then sends every session whole and
 //! every change after that. Each request gets a reply with its number.
-use crate::session::{Role, Update};
+use crate::session::{Role, Setup, Update};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,8 +23,9 @@ pub struct NewSession {
     pub role: Role,
     pub parent: Option<String>,
     pub folder: PathBuf,
-    pub model: String,
-    pub permission_mode: String,
+    pub setup: Setup,
+    /// Only for an orchestrator. Without it, its sessions get the same setup as itself.
+    pub for_sessions: Option<Setup>,
     /// What it was started to do. Empty for one that the person started.
     pub brief: String,
 }
@@ -41,6 +42,13 @@ pub enum Request {
         session: String,
         need: String,
         answer: Answer,
+    },
+    /// Change what a session runs with, also in the middle of a turn. Sessions that an orchestrator has started
+    /// already keep theirs.
+    Configure {
+        session: String,
+        setup: Setup,
+        for_sessions: Option<Setup>,
     },
     /// Stop what a session is doing, but keep it running.
     Interrupt { session: String },
@@ -76,6 +84,7 @@ pub type Outcome = Result<Option<String>, String>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[allow(clippy::large_enum_variant)] // each is written or read, and then gone
 pub enum FromHub {
     /// The hub's version, which can be another than the window's after an update.
     Hello(String),
@@ -86,6 +95,7 @@ pub enum FromHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Mode;
 
     #[test]
     fn survives_the_trip() {
@@ -105,8 +115,11 @@ mod tests {
                 role: Role::Delivery,
                 parent: None,
                 folder: "C:\\a b".into(),
-                model: "sonnet".into(),
-                permission_mode: "auto".into(),
+                setup: Setup {
+                    model: "sonnet".into(),
+                    mode: Mode::AcceptEdits,
+                },
+                for_sessions: None,
                 brief: String::new(),
             }),
         ] {

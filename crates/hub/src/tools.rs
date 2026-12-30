@@ -147,12 +147,15 @@ fn tools_for(role: Role) -> Value {
         tool(
             "start_session",
             "Start a session that works by itself and reports back to you. It knows nothing but its brief.",
-            &["folder"],
+            &["folder", "model", "permission_mode"],
             json!({"name":text("A short name of letters, digits and hyphens, such as 1412-gift-cards"),
                 "role":{"type":"string","enum":["delivery","exploration"],
                     "description":"A delivery builds something. An exploration finds something out and changes nothing."},
                 "brief":text("Everything it needs to know"),
-                "folder":text("The full path of the repository to work in, when it isn't your own folder")})
+                "folder":text("The full path of the repository to work in, when it isn't your own folder"),
+                "model":text("Only when the person has asked for another than usual: opus, sonnet, haiku or a full name"),
+                "permission_mode":{"type":"string","enum":["plan","manual","acceptEdits","auto"],
+                    "description":"Only to give the session less freedom than the person has chosen for your sessions"}})
         ),
         tool(
             "list_sessions",
@@ -263,10 +266,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_folder_is_optional() {
+    fn what_can_be_left_out() {
         let all = tools_for(Role::Orchestrator);
         let start = &all[0]["inputSchema"];
         assert_eq!(start["required"], json!(["brief", "name", "role"]));
         assert!(start["properties"]["folder"].is_object());
+        assert!(start["properties"]["model"].is_object());
     }
 }

@@ -10,7 +10,7 @@ use crate::store::{KINDS, Record, Report, Store, VERSION};
 use crate::tools::{Call, Desk, Tools, settings};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
-use hub_core::session::{Need, Role, Session, State, Update};
+use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 pub use hub_core::wire::NewSession;
 use hub_core::wire::{Answer as Chosen, Outcome, Request};
 use serde_json::{Value, json};
@@ -190,6 +190,8 @@ struct Run {
     background: usize,
     /// It has set itself a timer, which only lives in the process.
     timer: bool,
+    /// Settings that Claude Code hasn't agreed to yet: the request's id, and what to go back to if it refuses.
+    unsettled: Vec<(String, Setup)>,
     /// The number of the last process.
     number: u64,
     /// Messages for the next process, while the last one is ending. Two must never write one conversation.
@@ -286,6 +288,14 @@ impl Inner {
             } => {
                 let at = self.find(&session)?;
                 self.answer(at, &need, &answer)?;
+            }
+            Request::Configure {
+                session,
+                setup,
+                for_sessions,
+            } => {
+                let at = self.find(&session)?;
+                self.configure(at, setup, for_sessions)?;
             }
             Request::Interrupt { session } => {
                 let at = self.find(&session)?;
@@ -444,6 +454,7 @@ impl Inner {
         if !new.folder.is_dir() {
             return Err(format!("There is no folder {}.", new.folder.display()));
         }
+        check_setups(&new.setup, new.for_sessions.as_ref())?;
         if let Some(p) = &new.parent {
             self.find(p)?;
         }
@@ -457,12 +468,13 @@ impl Inner {
                 name: name.into(),
                 role: new.role,
                 parent: new.parent,
+                folder: new.folder,
+                setup: new.setup,
+                for_sessions: new.for_sessions,
+                actual: None,
                 state: State::Stopped,
                 needs: vec![],
             },
-            folder: new.folder,
-            model: new.model,
-            permission_mode: new.permission_mode,
             brief: new.brief,
             reports: vec![],
             in_turn: false,
@@ -509,6 +521,68 @@ impl Inner {
         Ok(())
     }
 
+    fn configure(&mut self, at: usize, setup: Setup, for_sessions: Option<Setup>) -> Answer<()> {
+        check_setups(&setup, for_sessions.as_ref())?;
+        let r = &mut self.sessions[at];
+        r.record.session.for_sessions = for_sessions;
+        let before = std::mem::replace(&mut r.record.session.setup, setup.clone());
+        let mut asked = vec![];
+        if setup.model != before.model {
+            asked.push(json!({"subtype":"set_model","model":setup.model}));
+        }
+        if setup.mode != before.mode {
+            asked.push(json!({"subtype":"set_permission_mode","mode":setup.mode.word()}));
+        }
+        // Without a process there is nobody to ask, and the next one starts with it.
+        for request in asked.into_iter().filter(|_| r.process.is_some()) {
+            let id = Uuid::new_v4().to_string();
+            r.write(&json!({"type":"control_request","request_id":id,"request":request}));
+            r.unsettled.push((id, before.clone()));
+        }
+        self.changed(at);
+        Ok(())
+    }
+
+    fn setting_answered(&mut self, at: usize, response: &Value) {
+        let r = &mut self.sessions[at];
+        let place = r
+            .unsettled
+            .iter()
+            .position(|(id, _)| response["request_id"] == id.as_str());
+        let Some(place) = place else { return };
+        let (_, before) = r.unsettled.remove(place);
+        if response["subtype"] != "error" {
+            return;
+        }
+        // Otherwise the next process would start with what this one refused.
+        r.record.session.setup = before;
+        self.changed(at);
+        let why = response["error"]
+            .as_str()
+            .unwrap_or("Claude Code didn't say why.");
+        self.add(
+            at,
+            vec![Item::new(Kind::Error, "The setting was not changed", why)],
+        );
+    }
+
+    /// Claude Code says what it runs with, which can be another thing than what was asked for.
+    fn runs_with(&mut self, at: usize, v: &Value) {
+        let session = &mut self.sessions[at].record.session;
+        let mut actual = session.actual.clone().unwrap_or_default();
+        if let Some(model) = v["model"].as_str() {
+            actual.model = model.into();
+        }
+        if let Some(mode) = v["permissionMode"].as_str() {
+            let manual = mode == "default";
+            actual.mode = if manual { Mode::Manual.word() } else { mode }.into();
+        }
+        if session.actual.as_ref() != Some(&actual) {
+            session.actual = Some(actual);
+            self.changed(at);
+        }
+    }
+
     fn interrupt(&mut self, at: usize) {
         self.sessions[at].write(
             &json!({"type":"control_request","request_id":Uuid::new_v4().to_string(),
@@ -548,8 +622,11 @@ impl Inner {
         if r.record.session.state == State::Terminal {
             return Err("The session is open in a terminal.".into());
         }
-        if !r.record.folder.is_dir() {
-            return Err(format!("The folder {} is gone.", r.record.folder.display()));
+        if !r.record.session.folder.is_dir() {
+            return Err(format!(
+                "The folder {} is gone.",
+                r.record.session.folder.display()
+            ));
         }
         let claude = self.config.claude.clone().or_else(claude_path);
         let claude = claude.ok_or("Claude Code was not found on PATH.")?;
@@ -568,9 +645,9 @@ impl Inner {
             session: id.parse().expect("made from a Uuid"),
             resume,
             name: &r.record.session.name,
-            folder: &r.record.folder,
-            model: &r.record.model,
-            permission_mode: &r.record.permission_mode,
+            folder: &r.record.session.folder,
+            model: &r.record.session.setup.model,
+            permission_mode: r.record.session.setup.mode.word(),
             role_file: &role_file,
             mcp_file: &mcp_file,
         }
@@ -594,6 +671,7 @@ impl Inner {
         r.number = number;
         r.process = Some(process);
         (r.background, r.timer) = (0, false);
+        r.unsettled.clear();
         r.write(&json!({"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}));
         Ok(())
     }
@@ -640,9 +718,12 @@ impl Inner {
             // Every turn begins with one, also a turn that Claude Code starts itself.
             "system" if v["subtype"] == "init" => {
                 self.check_tools(at, v);
+                self.runs_with(at, v);
                 self.sessions[at].record.in_turn = true;
                 self.set_state(at, State::Working);
             }
+            "system" if v["permissionMode"].is_string() => self.runs_with(at, v),
+            "control_response" => self.setting_answered(at, &v["response"]),
             "system" if v["subtype"] == "background_tasks_changed" => {
                 let r = &mut self.sessions[at];
                 r.background = v["tasks"].as_array().map_or(0, Vec::len);
@@ -791,7 +872,7 @@ impl Inner {
                     "exploration" => Role::Exploration,
                     _ => return Err("The role is delivery or exploration.".into()),
                 };
-                self.start_child(me, role, arg("name"), arg("brief"), arg("folder"))
+                self.start_child(me, role, &call.input)
             }
             (Role::Orchestrator, "list_sessions") => Ok(self.list_children(me)),
             (Role::Orchestrator, "read_session") => {
@@ -817,17 +898,15 @@ impl Inner {
         }
     }
 
-    fn start_child(
-        &mut self,
-        me: usize,
-        role: Role,
-        name: &str,
-        brief: &str,
-        folder: &str,
-    ) -> Answer<String> {
+    fn start_child(&mut self, me: usize, role: Role, input: &Value) -> Answer<String> {
+        let arg = |k: &str| input[k].as_str().unwrap_or("").trim();
+        let (name, brief, folder) = (arg("name"), arg("brief"), arg("folder"));
         let fits = |c: char| c.is_alphanumeric() || "-_.".contains(c);
-        if name.is_empty() || name.chars().count() > 40 || !name.chars().all(fits) {
-            return Err("Give a name of at most 40 letters, digits and hyphens.".into());
+        if !name.starts_with(char::is_alphanumeric)
+            || name.chars().count() > 40
+            || !name.chars().all(fits)
+        {
+            return Err("Give a name of at most 40 letters, digits and hyphens that starts with a letter or digit.".into());
         }
         if brief.is_empty() {
             return Err("Give a brief. The session knows nothing else.".into());
@@ -837,26 +916,40 @@ impl Inner {
                 "You already have a session named {name}. Write to it with message_session."
             ));
         }
-        let mine = self.sessions[me].record.clone();
+        let mine = self.sessions[me].record.session.clone();
         let folder = match folder {
             "" => mine.folder,
             f if PathBuf::from(f).is_absolute() => f.into(),
             _ => return Err("Give the folder's full path.".into()),
         };
+        let mut setup = mine.for_sessions.unwrap_or(mine.setup);
+        if !arg("model").is_empty() {
+            setup.model = arg("model").into();
+        }
+        if !arg("permission_mode").is_empty() {
+            let mode: Mode = serde_json::from_value(input["permission_mode"].clone())
+                .map_err(|_| "The permission mode is plan, manual, acceptEdits or auto.")?;
+            if mode > setup.mode {
+                let most = setup.mode.word();
+                return Err(format!(
+                    "The person allows your sessions at most the mode {most}."
+                ));
+            }
+            setup.mode = mode;
+        }
         let id = self.create(NewSession {
             name: name.into(),
             role,
-            parent: Some(mine.session.id),
+            parent: Some(mine.id),
             folder,
-            model: mine.model,
-            // The person chose it for the orchestrator, so no session gets a freer one.
-            permission_mode: mine.permission_mode,
+            setup,
+            for_sessions: None,
             brief: brief.into(),
         })?;
         let at = self.find(&id)?;
         let text = format!(
             "{MARK} Brief from the orchestrator {}:\n\n{brief}",
-            mine.session.name
+            mine.name
         );
         self.send(at, Kind::Report, &text)?;
         Ok(format!(
@@ -875,7 +968,7 @@ impl Inner {
                     .last()
                     .map(|l| format!("{}: {}", l.kind, l.summary));
                 json!({"name":r.session.name,"role":r.session.role,"state":r.session.state,
-                    "folder":r.folder,"last_report":last})
+                    "folder":r.session.folder,"last_report":last})
             })
             .collect();
         serde_json::to_string_pretty(&list).unwrap_or_default()
@@ -997,6 +1090,7 @@ impl Run {
             quiet_since: Instant::now(),
             background: 0,
             timer: false,
+            unsettled: vec![],
             number: 0,
             waiting: vec![],
         }
@@ -1039,5 +1133,19 @@ impl Run {
 
     fn say(&self, text: &str) {
         self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
+    }
+}
+
+fn check_setups(own: &Setup, for_sessions: Option<&Setup>) -> Answer<()> {
+    // The model goes on a command line.
+    let fits = |c: char| c.is_ascii_alphanumeric() || "-_.:@/[]".contains(c);
+    let good = |m: &str| (1..100).contains(&m.len()) && !m.starts_with('-') && m.chars().all(fits);
+    let mut models = [Some(own), for_sessions]
+        .into_iter()
+        .flatten()
+        .map(|s| &s.model);
+    match models.find(|m| !good(m)) {
+        Some(m) => Err(format!("{m:?} is not the name of a model.")),
+        None => Ok(()),
     }
 }

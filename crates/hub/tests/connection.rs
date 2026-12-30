@@ -6,7 +6,7 @@ use hub::client::{Client, Event, Timing};
 use hub::hub::{Config, IDLE};
 use hub::server::Server;
 use hub_core::conversation::{Item, Kind};
-use hub_core::session::{Role, State, Update};
+use hub_core::session::{Mode, Role, Setup, State, Update};
 use hub_core::wire::{ADDRESS_FILE, Address, NewSession, Outcome, Request};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -107,8 +107,11 @@ fn new_session(folder: &Folder) -> Request {
         role: Role::Orchestrator,
         parent: None,
         folder: folder.0.clone(),
-        model: "sonnet".into(),
-        permission_mode: "manual".into(),
+        setup: Setup {
+            model: "sonnet".into(),
+            mode: Mode::Manual,
+        },
+        for_sessions: None,
         brief: String::new(),
     })
 }

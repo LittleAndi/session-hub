@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 const TIME_TO_START: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // one at a time, never stored
 pub enum Event {
     /// Forget all sessions. The updates that follow have every one of them.
     Connected,

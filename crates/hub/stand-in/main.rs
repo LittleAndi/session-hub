@@ -139,13 +139,19 @@ impl Claude {
                 {"name":"tidy","description":"A skill of the person's own","argumentHint":""}],
                 "pid":std::process::id(),"claude_code_version":"2.1.358"}),
             "interrupt" => json!({"still_queued":[]}),
+            "set_model" if q["model"] == "nonsense" => {
+                self.out(json!({"type":"control_response","response":
+                    {"subtype":"error","request_id":v["request_id"],"error":"Unable to validate model"}}));
+                return false;
+            }
             "set_model" => {
                 self.model = q["model"].as_str().unwrap_or("").into();
                 json!({"model":self.model})
             }
             "set_permission_mode" => {
                 self.mode = q["mode"].as_str().unwrap_or("").into();
-                json!({"mode":self.mode})
+                self.out(json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode()}));
+                json!({"mode":self.mode()})
             }
             _ => {
                 let e = format!("Unsupported control request subtype: {kind}");
@@ -159,13 +165,22 @@ impl Claude {
         kind == "interrupt"
     }
 
+    /// Claude Code takes `manual` and says `default`.
+    fn mode(&self) -> &str {
+        if self.mode == "manual" {
+            "default"
+        } else {
+            &self.mode
+        }
+    }
+
     fn turn(&mut self, text: &str) {
         self.keep(json!({"type":"user","message":{"role":"user","content":text}}));
         let key = std::env::var_os("ANTHROPIC_API_KEY").is_some();
         self.out(json!({"type":"system","subtype":"init",
             "cwd":std::env::current_dir().unwrap_or_default(),"tools":["Bash","Read","AskUserQuestion"],
             "mcp_servers":[{"name":"hub","status":"connected"}],"model":self.model,
-            "permissionMode":if self.mode == "manual" { "default" } else { &self.mode },
+            "permissionMode":self.mode(),
             "apiKeySource":if key { "ANTHROPIC_API_KEY" } else { "none" },"claude_code_version":"2.1.358"}));
 
         let body = match text.split_once("\n\n") {

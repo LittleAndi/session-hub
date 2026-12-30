@@ -20,9 +20,6 @@ pub struct Record {
     pub created: u64,
     #[serde(flatten)]
     pub session: Session,
-    pub folder: PathBuf,
-    pub model: String,
-    pub permission_mode: String,
     #[serde(default)]
     pub brief: String,
     #[serde(default)]
@@ -160,7 +157,7 @@ fn read_items(from: File) -> Vec<Item> {
 mod tests {
     use super::*;
     use hub_core::conversation::Kind;
-    use hub_core::session::{Role, State};
+    use hub_core::session::{Mode, Role, Setup, State};
     use uuid::Uuid;
 
     fn store() -> Store {
@@ -176,12 +173,16 @@ mod tests {
                 name: "Räkna".into(),
                 role: Role::Delivery,
                 parent: Some("p".into()),
+                folder: "C:\\Workspace\\min mapp".into(),
+                setup: Setup {
+                    model: "sonnet".into(),
+                    mode: Mode::Auto,
+                },
+                for_sessions: None,
+                actual: None,
                 state: State::Working,
                 needs: vec![],
             },
-            folder: "C:\\Workspace\\min mapp".into(),
-            model: "sonnet".into(),
-            permission_mode: "auto".into(),
             brief: "Do it\nwell".into(),
             reports: vec![Report {
                 kind: "DONE".into(),

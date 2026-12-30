@@ -2,6 +2,7 @@
 use crate::conversation::Item;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,6 +28,47 @@ pub enum State {
     Terminal,
 }
 
+/// How much a session may do without asking, the strictest first. Claude Code's mode that asks for nothing at all is
+/// left out on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    /// Reads and plans, and changes nothing.
+    Plan,
+    /// Asks before each change.
+    Manual,
+    AcceptEdits,
+    /// Claude Code decides what is safe enough.
+    Auto,
+}
+
+impl Mode {
+    /// Claude Code's word for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Plan => "plan",
+            Mode::Manual => "manual",
+            Mode::AcceptEdits => "acceptEdits",
+            Mode::Auto => "auto",
+        }
+    }
+}
+
+/// What a session runs with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Setup {
+    /// `sonnet` and the like, or a model's full name.
+    pub model: String,
+    pub mode: Mode,
+}
+
+/// What Claude Code says that it runs with, in its own words.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Actual {
+    pub model: String,
+    pub mode: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -35,6 +77,16 @@ pub struct Session {
     /// The orchestrator that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Where it works.
+    pub folder: PathBuf,
+    /// What the person chose.
+    pub setup: Setup,
+    /// For the sessions that an orchestrator starts: what they get, and the freest mode it may give them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_sessions: Option<Setup>,
+    /// Not known before the first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<Actual>,
     pub state: State,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<Need>,
