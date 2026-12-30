@@ -4,6 +4,7 @@ Newest first. Add a line when something is settled that a later reader would oth
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-31 | The icon is sessions in a stack, with the one that needs you in front. | Its shape and yellow front stand out among the blue icons in the taskbar. The drawings are in `crates/app/icon`. |
 | 2026-12-31 | The window is compared with the chosen layout by a tool, `tools/look.mjs`, at every change. | The first build had drifted from the layout, and nobody saw it before the person who had chosen it. |
 | 2026-12-31 | Steps between answers are folded to one line, in all sessions, and long output shows ten lines. | Every command on its own line hid the conversation. |
 | 2026-12-30 | An orchestrator can span several repositories. It starts with a main one, and more can be added later. | Work crosses repositories at times, and this is harder to add afterwards. |
