@@ -12,11 +12,31 @@ window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  cl
 
 **The window** shows what the hub has and sends what the person does. It holds nothing that matters, so closing it stops nothing.
 
-**A session** is an ordinary Claude Code session run with `claude -p`. Its conversation can be opened in a terminal with `claude --resume` and brought back.
+**A session** is an ordinary Claude Code session run with `claude -p`. Its conversation can be opened in a terminal with `claude --resume` and brought back. The hub ends its own process first, and the window opens the terminal. Afterwards what was said there is read from Claude Code's transcript, from where it ended before.
 
-**The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own.
+**The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own. A report is saved before it is passed on, so one that can't be delivered waits for the orchestrator's next message.
 
-Both processes are the same program, so there is one file to build and install.
+Both processes are the same program, so there is one file to build and install. Windows can't replace a program that is running, so `update.cmd` runs a copy of what was built.
+
+## Inside the hub
+
+One thread owns every session and handles one message at a time: requests from windows, lines from Claude Code, and the ends of processes. Nothing is shared and nothing polls. Work that takes time belongs on another thread that reports back to the same queue.
+
+Each process has a keeper thread that waits for its end and kills it if it won't go. A message to a session whose last process is still ending waits for that end, so two never write one conversation. On Windows each session is in a job object of its own, which also takes what it left running and an `npm` install's `claude.cmd` with it.
+
+Everything is in `%LOCALAPPDATA%\SessionHub`. Each session has a folder under `sessions` with its record in `session.json`, replaced in one step, and its conversation as shown in `conversation.jsonl`, one item per line. The record has a version. The transcript that Claude Code resumes from is its own, under `.claude\projects`.
+
+A record says when a turn is under way and which messages came since the last finished one. After a restart the hub goes on with such turns: it tells Claude what happened, and sends again what Claude's transcript shows it never got. After three tries in a row without a finished turn it leaves the session to the person. An orchestrator is told when one of its sessions fails, since such a session sends no report.
+
+A session that has nothing to do for ten minutes has its process ended, and the next message resumes it. One with a command running in the background or a timer set is left alone, since both live in the process.
+
+One limit (four) covers the processes of all sessions that orchestrators have started. Beyond it a session is `queued`, and idle ones are ended to make room. Orchestrators, and sessions that the person writes to, don't wait.
+
+A delivery gets a git worktree in `.claude/worktrees` of the repository, on the newest commit of the default branch, before its process starts. Without one it doesn't start, so it never works in the person's checkout. A folder that isn't in a repository is used as it is. The worktree is removed when the session has reported `DONE`, its process has ended, and merging what it holds into the default branch would change nothing, which also recognizes a squash merge. Anything uncommitted keeps it. If the session is woken later, it gets a new one in the same place, since Claude Code finds a conversation by its folder.
+
+An orchestrator keeps its plan in its record, through a tool. While the plan waits for the person's go the hub starts no deliveries for it. The person gives the go with a button, or in words that the orchestrator reads. It can't lift the wait before the person has said something.
+
+`hub.log` names sessions by the start of their id. Their names are the person's words, and error output may quote the conversation.
 
 ## What the trial taught us
 
@@ -28,14 +48,22 @@ These cost time to find. Keep them in mind when writing the real version.
 - Pass the role's instructions and the MCP settings as files. `claude.cmd` can't take line breaks in an argument, and a token on the command line is visible to other programs.
 - Use `--resume` only when a transcript exists, otherwise `--session-id`.
 - Permission requests and questions arrive as `can_use_tool` control requests when `--permission-prompt-tool stdio` is set.
+- Set `alwaysLoad` for the hub in the MCP settings. Otherwise Claude Code hides the tools until the model searches for them.
+- A refused API request ends the turn with `subtype: "success"` and `is_error: true`. Only `is_error` tells.
+- An interrupt during a permission request withdraws it with `control_cancel_request`. The turn then ends as `error_during_execution`, with a diagnostic for its error text that isn't meant for people.
+- The answer to `initialize` lists the commands and skills that work with `-p`, before any message and without using tokens. They differ between folders, so the hub keeps them per session.
+- `set_model` and `set_permission_mode` control requests change a running session.
+- `get_usage` with `skip_behaviors` tells how much of the plan is used. Without it, Claude Code reads through a week of conversations first.
+- `apiKeySource` in a turn's first line says if a session runs on a key. `rate_limit_event` says if it runs beyond the plan.
 
 **Windows**
 - Each copy of a socket keeps its own read timeout. Clear it on the copy that reads, or the hub goes deaf after a few seconds.
-- A job object with "kill on close" ends the sessions when the hub ends, however it ends.
+- A job object with "kill on close" ends a session when the hub ends, however it ends.
 - Start processes without a console window, and the hub detached from the window.
 
 **Two writers**
 - Two processes must never write one conversation. Wait for the old one to end before resuming or opening a terminal, and hold a lock file so that only one hub runs.
+- `claude agents --json --all` lists the sessions that are open in terminals, each with a `pid`. One that still asks whether to trust a folder isn't listed yet.
 
 **Losing things**
 - The window keeps the text until the hub has confirmed it.
@@ -48,3 +76,6 @@ These cost time to find. Keep them in mind when writing the real version.
 **Slint**
 - Its text element has no headings or tables, so `markdown.rs` cuts the text into blocks and the window draws each one.
 - Text can only be selected within one block.
+- A list keeps only the rows in view, and guesses the height of the others. To show the end, ask for the last row with `ensure-row-visible`; a position worked out from `content-height` is a guess. `rows.rs` ends with an empty row for this, since a row taller than the window would show its top.
+- A text's smallest width is its longest word. Set `min-width: 0px`, or a long path pushes the row out of view instead of being broken.
+- A layout with `x` or `width` set no longer gives its parent a height.

@@ -58,12 +58,21 @@ pub fn items_of(line: &Value) -> Vec<Item> {
         _ => return vec![],
     };
     if line["isMeta"] == true
+        || line["isCompactSummary"] == true
         || line["isSidechain"] == true
         || !line["parent_tool_use_id"].is_null()
     {
         return vec![];
     }
     let content = &line["message"]["content"];
+    // The stream and the transcript spell it differently.
+    if line["is_api_error_message"] == true || line["isApiErrorMessage"] == true {
+        return vec![Item::new(
+            Kind::Error,
+            "The turn failed",
+            result_text(content),
+        )];
+    }
     if let Some(t) = content.as_str() {
         return text_item(kind, t).into_iter().collect();
     }
@@ -90,7 +99,25 @@ fn item_of_block(kind: Kind, b: &Value) -> Option<Item> {
 
 fn text_item(kind: Kind, t: &str) -> Option<Item> {
     let t = t.trim();
-    (!t.is_empty() && !t.starts_with("<system-reminder>")).then(|| Item::new(kind, "", t))
+    if t.starts_with("[Request interrupted by user") {
+        return Some(Item::new(Kind::Note, "", "Interrupted"));
+    }
+    // What a command such as a change of model says when it has run.
+    let said = t.strip_prefix("<local-command-stdout>");
+    if let Some(said) = said.and_then(|t| t.strip_suffix("</local-command-stdout>")) {
+        return (!said.trim().is_empty()).then(|| Item::new(Kind::Note, "", said.trim()));
+    }
+    // A command that was typed in a terminal.
+    let part = |tag: &str| {
+        let after = t.split_once(&format!("<{tag}>"))?.1;
+        Some(after.split_once(&format!("</{tag}>"))?.0.trim())
+    };
+    if kind == Kind::User && t.starts_with("<command-") {
+        let (name, args) = (part("command-name")?, part("command-args").unwrap_or(""));
+        return Some(Item::new(kind, "", format!("{name} {args}").trim_end()));
+    }
+    let hidden = ["<system-reminder>", "<task-notification>"];
+    (!t.is_empty() && !hidden.iter().any(|h| t.starts_with(h))).then(|| Item::new(kind, "", t))
 }
 
 /// What a tool call does, in full enough form to decide on: the command, or the change as a diff.
@@ -132,7 +159,14 @@ pub fn read_transcript(from: impl BufRead) -> Vec<Item> {
     from.split(b'\n')
         .map_while(Result::ok)
         .filter_map(|l| serde_json::from_slice(&l).ok())
-        .flat_map(|v: Value| items_of(&v))
+        .flat_map(|v: Value| {
+            // What was said in the middle of a turn. The stream has it as any other message.
+            let added = v["attachment"]["type"] == "queued_command";
+            match v["attachment"]["prompt"].as_str().filter(|_| added) {
+                Some(said) => text_item(Kind::User, said).into_iter().collect(),
+                None => items_of(&v),
+            }
+        })
         .collect()
 }
 
@@ -163,15 +197,51 @@ mod tests {
     }
 
     #[test]
+    fn what_claude_code_says_itself_is_not_the_persons_or_claudes() {
+        let user = |t: &str| json!({"type":"user","message":{"content":t}});
+        for (line, item) in [
+            (
+                json!({"type":"assistant","is_api_error_message":true,"message":{"content":[{"type":"text","text":"API Error: 400"}]}}),
+                Item::new(Kind::Error, "The turn failed", "API Error: 400"),
+            ),
+            (
+                user("[Request interrupted by user for tool use]"),
+                Item::new(Kind::Note, "", "Interrupted"),
+            ),
+            (
+                user("<local-command-stdout>Set model to opus</local-command-stdout>"),
+                Item::new(Kind::Note, "", "Set model to opus"),
+            ),
+        ] {
+            assert_eq!(items_of(&line), [item]);
+        }
+    }
+
+    #[test]
     fn leaves_out_what_is_not_the_conversation() {
         for hidden in [
             json!({"type":"assistant","parent_tool_use_id":"t","message":{"content":"x"}}),
             json!({"type":"user","isMeta":true,"message":{"content":"x"}}),
             json!({"type":"user","message":{"content":"<system-reminder>x</system-reminder>"}}),
+            json!({"type":"user","isCompactSummary":true,"message":{"content":"x"}}),
+            json!({"type":"user","message":{"content":"<task-notification>x</task-notification>"}}),
             json!({"type":"system","subtype":"init"}),
         ] {
             assert_eq!(items_of(&hidden), vec![], "{hidden}");
         }
+    }
+
+    #[test]
+    fn what_was_said_in_a_terminal() {
+        // As Claude Code 2.1.358 writes them.
+        let file = [
+            r#"{"type":"user","message":{"content":"<command-name>/compact</command-name>\n   <command-message>compact</command-message>\n   <command-args></command-args>"}}"#,
+            r#"{"type":"user","message":{"content":"<command-message>deliver</command-message>\n<command-name>/deliver</command-name>\n<command-args>12 now</command-args>"}}"#,
+            r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"in between"}}"#,
+        ];
+        let said = ["/compact", "/deliver 12 now", "in between"];
+        let got = read_transcript(file.join("\n").as_bytes());
+        assert_eq!(got, said.map(|t| Item::new(Kind::User, "", t)));
     }
 
     #[test]

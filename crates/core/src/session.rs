@@ -1,0 +1,165 @@
+//! What the window needs to know about a session, apart from its conversation.
+use crate::account::Account;
+use crate::commands::Command;
+use crate::conversation::Item;
+use crate::plan::Plan;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Talks to the person, plans, and starts the other two.
+    Orchestrator,
+    /// Builds one thing.
+    Delivery,
+    /// Finds something out and changes nothing.
+    Exploration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    /// No process. The next message starts one.
+    Stopped,
+    /// Has something to do, but waits for its turn or for its worktree.
+    Queued,
+    Idle,
+    Working,
+    /// Something in `needs` waits for the person.
+    Waiting,
+    /// Open in a terminal, so the hub leaves it alone.
+    Terminal,
+}
+
+/// How much a session may do without asking, the strictest first. Claude Code's mode that asks for nothing at all is
+/// left out on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    /// Reads and plans, and changes nothing.
+    Plan,
+    /// Asks before each change.
+    Manual,
+    AcceptEdits,
+    /// Claude Code decides what is safe enough.
+    Auto,
+}
+
+impl Mode {
+    /// Claude Code's word for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Plan => "plan",
+            Mode::Manual => "manual",
+            Mode::AcceptEdits => "acceptEdits",
+            Mode::Auto => "auto",
+        }
+    }
+}
+
+/// What a session runs with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Setup {
+    /// `sonnet` and the like, or a model's full name.
+    pub model: String,
+    pub mode: Mode,
+}
+
+/// What Claude Code says that it runs with, in its own words.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Actual {
+    pub model: String,
+    pub mode: String,
+    /// Where its API key comes from, if it runs on one instead of the subscription. That costs extra.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    /// The orchestrator that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Where it works.
+    pub folder: PathBuf,
+    /// An orchestrator's other repositories, besides the one in `folder`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<PathBuf>,
+    /// What the person chose.
+    pub setup: Setup,
+    /// For the sessions that an orchestrator starts: what they get, and the freest mode it may give them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_sessions: Option<Setup>,
+    /// Not known before the first turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<Actual>,
+    pub state: State,
+    /// The last thing it reported to its orchestrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
+    /// An orchestrator's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Plan>,
+    /// The key of the item in its orchestrator's plan that it works on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// The person is finished with this orchestrator. It is kept, and comes back if someone writes to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub put_away: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<Need>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reported {
+    /// `DONE`, `QUESTION` and so on.
+    pub kind: String,
+    pub summary: String,
+}
+
+/// A permission request, or a question when the tool is `AskUserQuestion`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Need {
+    /// Claude Code's id for the request. The answer carries it.
+    pub id: String,
+    pub tool: String,
+    pub input: Value,
+    /// When it was asked, in microseconds since 1970.
+    #[serde(default)]
+    pub asked: u64,
+}
+
+impl Need {
+    pub fn is_question(&self) -> bool {
+        self.tool == "AskUserQuestion"
+    }
+}
+
+/// What the hub tells a window. Applied in order they give the hub's own view.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "update", rename_all = "lowercase")]
+pub enum Update {
+    /// A whole session. It replaces what was known about it.
+    Whole {
+        session: Session,
+        items: Vec<Item>,
+        live: String,
+    },
+    /// Something other than the conversation changed.
+    Changed { session: Session },
+    /// More of a conversation. The live text is part of it now, so it starts over from nothing.
+    Items { id: String, items: Vec<Item> },
+    /// More of the text that Claude is writing.
+    Live { id: String, more: String },
+    /// The same for all sessions. Not told before one has had a process since the hub started.
+    Account { account: Account },
+    /// What can be written after a `/`. Not told before the session has had a process.
+    Commands { id: String, all: Vec<Command> },
+    /// The hub was asked to end. Windows close too, or they would start another.
+    Ending,
+}

@@ -1,0 +1,457 @@
+//! A stand-in for `claude -p`, so that the hub can be tested without a sign-in or tokens.
+//!
+//! Its messages have the shape that Claude Code 2.1.358 gave when it was run against a made-up model, cut down to
+//! what the hub reads. The first word of a message picks what happens:
+//!
+//! | Word | What it does |
+//! | --- | --- |
+//! | `tool` | reads a file and says so |
+//! | `permission` | asks to run a command |
+//! | `question` | asks the person to choose |
+//! | `background` | starts a command that runs on for a second after the turn |
+//! | `slow` | writes 200 words, 20 ms apart |
+//! | `fail` | a turn that the API refused |
+//! | `beyond` | the plan is used up, and it goes on at extra cost |
+//! | `die` | ends in the middle of the turn, with something on stderr |
+//! | `call` | uses one of the hub's tools: `call report {"kind":"DONE",…}` |
+//! | `count` | says how many messages the person has sent in the whole conversation |
+//!
+//! In a message that the hub passes on, the first word after the heading counts.
+//!
+//! With a file `api-key` in Claude Code's folder it says that it runs on a key, as with a key helper in the settings.
+//!
+//! `agents` as an argument prints the file `open.json` from there: the sessions that are open in terminals.
+//!
+//! Anything else is answered with `You said: …`.
+use hub_core::claude::{projects_dir, transcript_in};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
+use uuid::Uuid;
+
+struct Claude {
+    session: String,
+    model: String,
+    mode: String,
+    transcript: PathBuf,
+    /// The file with the hub's address and this session's token.
+    mcp: Option<String>,
+    input: Receiver<Value>,
+    /// Messages that came during a turn. They get turns of their own afterwards.
+    queued: Vec<String>,
+}
+
+/// Why a turn stopped before its end.
+enum Cut {
+    Interrupted,
+    InputClosed,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let value = |flag: &str| {
+        let at = args.iter().position(|a| a == flag)?;
+        args.get(at + 1).cloned()
+    };
+    if args.first().is_some_and(|a| a == "agents") {
+        // What is open in terminals. A test writes it.
+        let open = std::fs::read_to_string(projects_dir().with_file_name("open.json"));
+        println!("{}", open.unwrap_or("[]".into()));
+        return;
+    }
+    if args.iter().any(|a| a == "--bare") {
+        refuse("--bare ignores the subscription's sign-in");
+    }
+    for flag in ["--append-system-prompt-file", "--mcp-config"] {
+        if value(flag).is_some_and(|f| std::fs::metadata(f).is_err()) {
+            refuse(&format!("the file for {flag} was not found"));
+        }
+    }
+
+    let (new, old) = (value("--session-id"), value("--resume"));
+    let Some(session) = old.clone().or(new) else {
+        refuse("--session-id or --resume is missing");
+    };
+    let transcript = match (transcript_in(&projects_dir(), &session), old) {
+        (Some(p), Some(_)) => p,
+        (Some(_), None) => refuse(&format!("Session ID {session} is already in use.")),
+        (None, Some(_)) => {
+            let why = format!("No conversation found with session ID: {session}");
+            let e = json!({"type":"result","subtype":"error_during_execution","is_error":true,
+                "session_id":session,"total_cost_usd":0,"errors":[why]});
+            println!("{e}");
+            eprintln!("{why}");
+            std::process::exit(1);
+        }
+        (None, None) => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let folder = cwd
+                .to_string_lossy()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+            projects_dir().join(folder).join(format!("{session}.jsonl"))
+        }
+    };
+
+    let (tx, input) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line)
+                && tx.send(v).is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut claude = Claude {
+        session,
+        model: value("--model").unwrap_or("sonnet".into()),
+        mode: value("--permission-mode").unwrap_or("manual".into()),
+        transcript,
+        mcp: value("--mcp-config"),
+        input,
+        queued: vec![],
+    };
+    while let Some(text) = claude.next_message() {
+        claude.turn(&text);
+    }
+}
+
+fn refuse(why: &str) -> ! {
+    eprintln!("Error: {why}");
+    std::process::exit(1);
+}
+
+impl Claude {
+    fn next_message(&mut self) -> Option<String> {
+        while self.queued.is_empty() {
+            let v = self.input.recv().ok()?;
+            self.receive(&v);
+        }
+        Some(self.queued.remove(0))
+    }
+
+    /// Handle a line that isn't an answer to a request of ours. True when it interrupts the turn.
+    fn receive(&mut self, v: &Value) -> bool {
+        if v["type"] == "user" {
+            let text = v["message"]["content"].as_str().unwrap_or("");
+            self.queued.push(text.into());
+        }
+        if v["type"] != "control_request" {
+            return false;
+        }
+        let q = &v["request"];
+        let kind = q["subtype"].as_str().unwrap_or("");
+        let answer = match kind {
+            "initialize" => json!({"commands":[
+                {"name":"compact","description":"Free up context","argumentHint":"<instructions>","builtin":true},
+                {"name":"clear","description":"Start a new session","argumentHint":"[name]","aliases":["reset","new"],"builtin":true},
+                {"name":"tidy","description":"A skill of the person's own","argumentHint":""}],
+                "account":{"email":"person@example.com","subscriptionType":"team","tokenSource":"claude.ai"},
+                "pid":std::process::id(),"claude_code_version":"2.1.358"}),
+            "interrupt" => json!({"still_queued":[]}),
+            "get_usage" => {
+                json!({"subscription_type":"team","rate_limits_available":true,"rate_limits":{
+                "five_hour":{"utilization":43,"resets_at":"2126-12-30T19:00:00Z"},
+                "seven_day":{"utilization":12,"resets_at":"2126-12-30T19:00:00Z"}}})
+            }
+            "set_model" if q["model"] == "nonsense" => {
+                self.out(json!({"type":"control_response","response":
+                    {"subtype":"error","request_id":v["request_id"],"error":"Unable to validate model"}}));
+                return false;
+            }
+            "set_model" => {
+                self.model = q["model"].as_str().unwrap_or("").into();
+                json!({"model":self.model})
+            }
+            "set_permission_mode" => {
+                self.mode = q["mode"].as_str().unwrap_or("").into();
+                self.out(json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode()}));
+                json!({"mode":self.mode()})
+            }
+            _ => {
+                let e = format!("Unsupported control request subtype: {kind}");
+                self.out(json!({"type":"control_response","response":
+                    {"subtype":"error","request_id":v["request_id"],"error":e}}));
+                return false;
+            }
+        };
+        self.out(json!({"type":"control_response","response":
+            {"subtype":"success","request_id":v["request_id"],"response":answer}}));
+        kind == "interrupt"
+    }
+
+    /// Claude Code takes `manual` and says `default`.
+    fn mode(&self) -> &str {
+        if self.mode == "manual" {
+            "default"
+        } else {
+            &self.mode
+        }
+    }
+
+    fn turn(&mut self, text: &str) {
+        self.keep(json!({"type":"user","message":{"role":"user","content":text}}));
+        let helper = projects_dir().with_file_name("api-key").exists();
+        let key = match std::env::var_os("ANTHROPIC_API_KEY") {
+            Some(_) => "ANTHROPIC_API_KEY",
+            None if helper => "apiKeyHelper",
+            None => "none",
+        };
+        self.out(json!({"type":"system","subtype":"init",
+            "cwd":std::env::current_dir().unwrap_or_default(),"tools":["Bash","Read","AskUserQuestion"],
+            "mcp_servers":[{"name":"hub","status":"connected"}],"model":self.model,
+            "permissionMode":self.mode(),
+            "apiKeySource":key,"claude_code_version":"2.1.358"}));
+
+        let body = match text.split_once("\n\n") {
+            Some((head, body)) if head.starts_with("[hub]") => body,
+            _ => text,
+        };
+        let played = match body.split_whitespace().next().unwrap_or("") {
+            "tool" => self.read_a_file(),
+            "permission" => self.ask_permission(),
+            "question" => self.ask_a_question(),
+            "call" => self.use_the_hub(body),
+            "background" => self.leave_running(),
+            "slow" => self.say(&"word ".repeat(200), Duration::from_millis(20)),
+            "fail" => {
+                let why = "API Error: 400 This is what a refused request looks like";
+                self.out(json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":why}]},
+                    "error":"unknown","is_api_error_message":true,"api_error_status":400}));
+                // Claude Code calls this a success with `is_error` set.
+                return self.result(json!({"subtype":"success","is_error":true,"result":why,"terminal_reason":"api_error"}));
+            }
+            "beyond" => {
+                self.out(json!({"type":"rate_limit_event","rate_limit_info":
+                    {"status":"allowed","rateLimitType":"overage","isUsingOverage":true}}));
+                self.say_all("I go on.")
+            }
+            "die" => {
+                self.stream("I was about to");
+                eprintln!("the stand-in was told to die");
+                std::process::exit(3);
+            }
+            "count" => {
+                let all = std::fs::read_to_string(&self.transcript).unwrap_or_default();
+                let mine = all
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .filter(|v| v["type"] == "user" && v["message"]["content"].is_string());
+                self.say_all(&format!("You have sent {} messages.", mine.count()))
+            }
+            _ => self.say_all(&format!("You said: {text}")),
+        };
+        match played {
+            Ok(()) => self.result(json!({"subtype":"success","is_error":false,"result":"Done.","terminal_reason":"completed"})),
+            Err(Cut::Interrupted) => {
+                self.user(json!([{"type":"text","text":"[Request interrupted by user]"}]));
+                self.result(json!({"subtype":"error_during_execution","is_error":true,
+                    "errors":["[ede_diagnostic] result_type=user"],"terminal_reason":"aborted_streaming"}));
+            }
+            Err(Cut::InputClosed) => std::process::exit(0),
+        }
+    }
+
+    fn read_a_file(&mut self) -> Result<(), Cut> {
+        self.say_all("I'll look at the greeting.")?;
+        let id = self.call("Read", json!({"file_path":"greeting.txt"}));
+        self.returned(&id, "1\tHello\n2\t", false);
+        self.say_all("It says **Hello**.")
+    }
+
+    fn leave_running(&mut self) -> Result<(), Cut> {
+        let input = json!({"command":"sleep 1","run_in_background":true});
+        let id = self.call("Bash", input);
+        let changed =
+            |tasks| json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks});
+        self.out(changed(json!([{"task_id":"b1","task_type":"local_bash"}])));
+        let end = changed(json!([])).to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            println!("{end}");
+        });
+        self.returned(&id, "Command running in background with ID: b1.", false);
+        self.say_all("It runs in the background.")
+    }
+
+    fn use_the_hub(&mut self, text: &str) -> Result<(), Cut> {
+        let mut words = text.splitn(3, ' ').skip(1);
+        let (tool, input) = (words.next().unwrap_or(""), words.next().unwrap_or("{}"));
+        let input: Value = serde_json::from_str(input).expect("the arguments are JSON");
+        let id = self.call(&format!("mcp__hub__{tool}"), input.clone());
+        let (text, failed) = self.post(tool, &input);
+        self.returned(&id, &text, failed);
+        self.say_all(&format!("The hub said: {text}"))
+    }
+
+    /// Call a tool over MCP, with only what this one server needs.
+    fn post(&self, tool: &str, input: &Value) -> (String, bool) {
+        let file = std::fs::read(self.mcp.as_ref().expect("--mcp-config")).unwrap();
+        let hub = &serde_json::from_slice::<Value>(&file).unwrap()["mcpServers"]["hub"];
+        let host = hub["url"].as_str().unwrap().trim_start_matches("http://");
+        let host = host.trim_end_matches("/mcp");
+        let token = hub["headers"]["Authorization"].as_str().unwrap();
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":input}});
+        let body = body.to_string();
+        let mut s = std::net::TcpStream::connect(host).unwrap();
+        write!(
+            s,
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: {token}\r\nConnection: close\r\n\
+            Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let answer = std::io::read_to_string(s).unwrap();
+        let (_, answer) = answer.split_once("\r\n\r\n").unwrap();
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        let result = &answer["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or("").into();
+        (text, result["isError"] == true)
+    }
+
+    fn ask_permission(&mut self) -> Result<(), Cut> {
+        let command = json!({"command":"touch made-by-stand-in","description":"Create a file"});
+        let (id, answer) = self.ask("Bash", command)?;
+        if answer["behavior"] == "allow" {
+            self.returned(&id, "(Bash completed with no output)", false);
+            self.say_all("The file is there.")
+        } else {
+            let why = answer["message"].as_str().unwrap_or("").to_string();
+            self.returned(&id, &why, true);
+            self.say_all("Then I'll leave it.")
+        }
+    }
+
+    fn ask_a_question(&mut self) -> Result<(), Cut> {
+        let questions = json!({"questions":[
+            {"question":"Which color?","header":"Color","multiSelect":false,"options":[
+                {"label":"Blue","description":"Like the sea"},{"label":"Green","description":"Like the forest"}]},
+            {"question":"Which sizes?","header":"Sizes","multiSelect":true,"options":[
+                {"label":"Small","description":""},{"label":"Large","description":""}]}]});
+        let (id, answer) = self.ask("AskUserQuestion", questions)?;
+        if answer["behavior"] != "allow" {
+            self.returned(&id, answer["message"].as_str().unwrap_or(""), true);
+            return self.say_all("I'll decide myself then.");
+        }
+        let answers = answer["updatedInput"]["answers"].as_object().cloned();
+        let answers: Vec<String> = answers
+            .iter()
+            .flatten()
+            .map(|(q, a)| format!("\"{q}\"=\"{}\"", a.as_str().unwrap_or("")))
+            .collect();
+        let told = format!("Your questions have been answered: {}.", answers.join(", "));
+        self.returned(&id, &told, false);
+        self.say_all(&told)
+    }
+
+    /// Call a tool that needs the person, and wait for as long as it takes.
+    fn ask(&mut self, tool: &str, input: Value) -> Result<(String, Value), Cut> {
+        let id = self.call(tool, input.clone());
+        let request = Uuid::new_v4().to_string();
+        self.out(json!({"type":"control_request","request_id":request,"request":
+            {"subtype":"can_use_tool","tool_name":tool,"display_name":tool,"input":input,"tool_use_id":id}}));
+        loop {
+            let v = self.input.recv().map_err(|_| Cut::InputClosed)?;
+            if v["type"] == "control_response" && v["response"]["request_id"] == request.as_str() {
+                return Ok((id, v["response"]["response"].clone()));
+            }
+            if v["request"]["subtype"] == "interrupt" {
+                self.out(json!({"type":"control_cancel_request","request_id":request}));
+            }
+            if self.receive(&v) {
+                self.returned(
+                    &id,
+                    "The user doesn't want to proceed with this tool use.",
+                    true,
+                );
+                return Err(Cut::Interrupted);
+            }
+        }
+    }
+
+    fn say_all(&mut self, text: &str) -> Result<(), Cut> {
+        self.say(text, Duration::ZERO)
+    }
+
+    /// Write a text word by word, then the whole of it, as Claude Code does.
+    fn say(&mut self, text: &str, pause: Duration) -> Result<(), Cut> {
+        let mut said = 0;
+        for word in text.split_inclusive(' ') {
+            self.stream(word);
+            said += word.len();
+            if pause.is_zero() {
+                continue;
+            }
+            match self.input.recv_timeout(pause) {
+                Ok(v) if self.receive(&v) => {
+                    self.assistant(json!({"type":"text","text":text[..said]}));
+                    return Err(Cut::Interrupted);
+                }
+                // Closed input doesn't stop a turn that needs no answer.
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(pause),
+                _ => {}
+            }
+        }
+        self.assistant(json!({"type":"text","text":text}));
+        Ok(())
+    }
+
+    fn stream(&self, text: &str) {
+        self.out(
+            json!({"type":"stream_event","parent_tool_use_id":null,"event":
+            {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}}),
+        );
+    }
+
+    fn call(&self, tool: &str, input: Value) -> String {
+        let id = format!("toolu_{}", Uuid::new_v4().simple());
+        self.assistant(json!({"type":"tool_use","id":id,"name":tool,"input":input}));
+        id
+    }
+
+    fn returned(&self, call: &str, text: &str, failed: bool) {
+        self.user(
+            json!([{"type":"tool_result","tool_use_id":call,"content":text,"is_error":failed}]),
+        );
+    }
+
+    fn assistant(&self, block: Value) {
+        self.both(json!({"type":"assistant","message":{"role":"assistant","model":self.model,"content":[block]},
+            "parent_tool_use_id":null}));
+    }
+
+    fn user(&self, content: Value) {
+        self.both(json!({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":null}));
+    }
+
+    fn result(&self, mut v: Value) {
+        v["type"] = "result".into();
+        v["total_cost_usd"] = 0.01.into();
+        v["queued_turn_count"] = self.queued.len().into();
+        self.out(v);
+    }
+
+    fn both(&self, v: Value) {
+        self.keep(v.clone());
+        self.out(v);
+    }
+
+    fn out(&self, mut v: Value) {
+        v["session_id"] = self.session.as_str().into();
+        // The hub may be gone already, which is no reason to panic.
+        let _ = writeln!(std::io::stdout(), "{v}");
+    }
+
+    fn keep(&self, v: Value) {
+        let _ = std::fs::create_dir_all(self.transcript.parent().unwrap());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.transcript);
+        if let Ok(mut f) = file {
+            let _ = writeln!(f, "{v}");
+        }
+    }
+}

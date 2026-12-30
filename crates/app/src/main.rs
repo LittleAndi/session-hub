@@ -1,18 +1,150 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! The program. So far it opens a window that says whether Claude Code was found.
-#[allow(dead_code)] // the conversation view will use it
+//! The program. Without arguments it is the window.
+//!
+//! - `session-hub hub` is the hub. The window starts it when none is running.
+//! - `session-hub quit` ends the hub, every session in it and the open windows. Work under way goes on when a hub starts again.
+//! - `session-hub --samples [name]` shows made-up conversations, for working on the window.
+mod color;
+mod feed;
+mod kept;
+mod link;
 mod markdown;
+mod menu;
+mod needs;
+mod plan;
+mod rows;
+mod samples;
+mod window;
+mod words;
 
+use hub::client::{Client, Event, Timing, start_hub_process};
+use hub::hub::{Config, IDLE, SESSIONS, StartError};
+use hub::server::Server;
 use hub_core::claude::claude_path;
+use hub_core::conversation::{Item, Kind};
+use hub_core::paths::data_dir;
+use hub_core::session::Update;
+use std::error::Error;
+use std::sync::mpsc::channel;
+use std::time::Duration;
+use window::{Window, later, with};
 
 slint::include_modules!();
 
-fn main() -> Result<(), slint::PlatformError> {
-    let app = App::new()?;
-    app.set_version(env!("CARGO_PKG_VERSION").into());
-    app.set_claude(match claude_path() {
-        Some(p) => format!("Claude Code: {}", p.display()).into(),
-        None => "Claude Code was not found on PATH.".into(),
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("hub") => run_hub(),
+        Some("quit") => quit_hub(),
+        Some("--samples") => show_samples(args.next()),
+        _ => show_window(),
+    }
+}
+
+fn run_hub() -> Result<(), Box<dyn Error>> {
+    let config = Config {
+        data: data_dir(),
+        claude: None,
+        claude_config: None,
+        idle: IDLE,
+        sessions: SESSIONS,
+    };
+    match Server::start(config) {
+        Ok(server) => server.wait(),
+        // Two windows may have started one each.
+        Err(StartError::AlreadyRunning) => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn quit_hub() -> Result<(), Box<dyn Error>> {
+    let (tx, events) = channel();
+    let nothing_to_start = || Err(std::io::ErrorKind::NotFound.into());
+    let client = Client::new(&data_dir(), Timing::default(), nothing_to_start, move |e| {
+        let _ = tx.send(e);
     });
-    app.run()
+    let mut events = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(5)).ok());
+    if !events.any(|e| matches!(e, Event::Connected)) {
+        println!("No hub is running.");
+        return Ok(());
+    }
+    client.quit(drop);
+    // The sessions get a while to save their conversations.
+    let ended = events.any(|e| matches!(e, Event::Lost));
+    println!(
+        "{}",
+        if ended {
+            "The hub has ended."
+        } else {
+            "The hub is ending."
+        }
+    );
+    Ok(())
+}
+
+fn new_app() -> Result<App, slint::PlatformError> {
+    let app = App::new()?;
+    if !cfg!(windows) {
+        app.global::<Look>().set_mono("DejaVu Sans Mono".into());
+    }
+    app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.set_claude_missing(claude_path().is_none());
+    Ok(app)
+}
+
+fn show_window() -> Result<(), Box<dyn Error>> {
+    let app = new_app()?;
+    let on_event = |e| later(|w| w.event(e));
+    let client = Client::new(&data_dir(), Timing::default(), start_hub_process, on_event);
+    Window::open(
+        &app,
+        Box::new(move |request, done| client.ask(request, done)),
+        Some(data_dir().join("window.json")),
+    );
+    app.run()?;
+    with(Window::save);
+    Ok(())
+}
+
+fn show_samples(name: Option<String>) -> Result<(), Box<dyn Error>> {
+    let app = new_app()?;
+    let nobody = |_, done: window::Done| done(Err("There is no hub behind the samples.".into()));
+    Window::open(&app, Box::new(nobody), None);
+    later(move |w| {
+        w.event(Event::Connected);
+        w.event(Event::Update(Update::Account {
+            account: samples::account(),
+        }));
+        for s in samples::samples() {
+            if !s.writing.is_empty() {
+                write_slowly(s.session.id.clone(), s.writing);
+            }
+            w.event(Event::Update(Update::Commands {
+                id: s.session.id.clone(),
+                all: samples::commands(),
+            }));
+            w.event(Event::Update(Update::Whole {
+                session: s.session,
+                items: s.items,
+                live: String::new(),
+            }));
+        }
+        w.choose(name.as_deref().unwrap_or("checkout"));
+    });
+    Ok(app.run()?)
+}
+
+/// Add the text a word at a time, as it comes from Claude Code.
+fn write_slowly(id: String, text: &'static str) {
+    std::thread::spawn(move || {
+        let tell = |u| later(move |w| w.event(Event::Update(u)));
+        for word in text.split_inclusive(' ') {
+            std::thread::sleep(Duration::from_millis(60));
+            let (id, more) = (id.clone(), word.into());
+            tell(Update::Live { id, more });
+        }
+        let items = vec![Item::new(Kind::Assistant, "", text)];
+        tell(Update::Items { id, items });
+    });
 }

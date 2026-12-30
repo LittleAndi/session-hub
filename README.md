@@ -2,7 +2,7 @@
 
 Desktop app for running several Claude Code orchestrators in parallel, each with its own delivery and exploration sessions. Built in Rust and Slint.
 
-**Status:** just started. The program opens an empty window. A trial has shown that the approach works on Windows with a Claude subscription, and the first version for real work is planned as [milestones](https://github.com/lars-nystrom-mio/session-hub/milestones) and [issues](https://github.com/lars-nystrom-mio/session-hub/issues). Until then, [session-board](https://github.com/lars-nystrom-mio/session-board) is what to use.
+**Status:** most of the first version is written: several orchestrators with their sessions, plans and one list of what needs you. It has been run on Linux and under Wine, not yet on Windows. A trial has shown that the approach works on Windows with a Claude subscription, and the first version for real work is planned as [milestones](https://github.com/lars-nystrom-mio/session-hub/milestones) and [issues](https://github.com/lars-nystrom-mio/session-hub/issues). Until then, [session-board](https://github.com/lars-nystrom-mio/session-board) is what to use.
 
 ## Build and run on Windows
 
@@ -10,18 +10,23 @@ You need Rust 1.96 or later and Claude Code, signed in.
 
 ```powershell
 cd C:\Workspace\session-hub
-git pull
-cargo run --release --locked
+.\update.cmd
 ```
 
+That fetches the newest version, builds it, ends the one that is running and starts the new one. Use it for every update. Work that was under way goes on in the new version, and half-written messages are kept.
+
 The first build downloads a few hundred packages from crates.io. If the linker is missing, open Visual Studio Installer and add "Desktop development with C++".
+
+The window starts the hub, a process of its own that runs on when the window is closed. To open the window again, start `target\app\session-hub.exe`. With `quit` after it, it ends the hub and the open windows, and what was under way goes on the next time.
+
+To look at the window with made-up conversations, without Claude Code: `cargo run --release --locked -- --samples`.
 
 ## Where things are
 
 | Folder | What |
 | --- | --- |
 | `crates/core` | Conversations, Claude Code's messages, and where files live. Shared by the hub and the window. |
-| `crates/hub` | The hub: starts and owns the Claude Code sessions. |
+| `crates/hub` | The hub: starts and owns the Claude Code sessions. Its tests run against a stand-in for Claude Code in `stand-in`. |
 | `crates/app` | The program and its Slint window. |
 | `docs` | [How it fits together](docs/architecture.md) and [what has been decided](docs/decisions.md). |
 

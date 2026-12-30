@@ -1,0 +1,144 @@
+// The orchestrators on the left, each with its sessions under it.
+import { ListView, Button } from "std-widgets.slint";
+import { Look } from "look.slint";
+
+export enum Light { off, ready, done, working, waiting, failed }
+export struct SessionRow {
+    id: string,
+    name: string,
+    // Its state in a few words.
+    about: string,
+    light: Light,
+    child: bool,
+    // Not a session, but the heading over the orchestrators that are put away.
+    heading: bool,
+    can-fold: bool,
+    folded: bool,
+}
+
+component Row inherits Rectangle {
+    in property <SessionRow> s;
+    in property <bool> selected;
+    callback choose();
+    callback fold();
+    height: s.child ? 40px : 46px;
+    background: root.selected ? Look.selected : touch.has-hover ? Look.hover : transparent;
+    accessible-role: button;
+    accessible-label: s.name + ", " + s.about;
+    accessible-action-default => { root.choose(); }
+
+    touch := TouchArea { mouse-cursor: pointer; clicked => { if (s.heading) { root.fold(); } else { root.choose(); } } }
+    HorizontalLayout {
+        padding-left: s.child ? 30px : 6px;
+        padding-right: 10px;
+        spacing: 8px;
+        if !s.child: Rectangle {
+            width: 16px;
+            accessible-role: button;
+            accessible-label: s.folded ? "Show its sessions" : "Hide its sessions";
+            accessible-action-default => { root.fold(); }
+            if s.can-fold: TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.fold(); }
+                Text { text: s.folded ? "▸" : "▾"; color: Look.dim; font-size: 12px; }
+            }
+        }
+        if !s.heading: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                border-width: s.light == Light.off ? 1px : 0px;
+                border-color: Look.dim;
+                background: s.light == Light.waiting ? Look.warn : s.light == Light.working ? Look.accent : s.light == Light.failed ? Look.bad : s.light == Light.ready ? Look.good : s.light == Light.done ? Look.dim : transparent;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: s.name;
+                color: s.heading ? Look.dim : Look.text;
+                font-size: 13px;
+                font-weight: s.child ? 400 : 600;
+                overflow: elide;
+            }
+            if s.about != "": Text {
+                text: s.about;
+                color: s.light == Light.waiting ? Look.warn : s.light == Light.failed ? Look.bad : Look.dim;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component SessionList inherits Rectangle {
+    in property <[SessionRow]> sessions;
+    in property <string> selected;
+    callback choose(id: string);
+    callback fold(id: string);
+    callback new();
+    in property <string> account;
+    in property <string> signed-in-as;
+    // How many requests wait for the person, and whether they are what is shown.
+    in property <int> needs;
+    in property <bool> needs-shown;
+    callback show-needs();
+    background: Look.side;
+
+    VerticalLayout {
+        padding-top: 6px;
+        Rectangle {
+            height: 40px;
+            background: root.needs-shown ? Look.selected : touch.has-hover ? Look.hover : transparent;
+            accessible-role: button;
+            accessible-label: "Needs you, " + root.needs;
+            accessible-action-default => { root.show-needs(); }
+            touch := TouchArea { mouse-cursor: pointer; clicked => { root.show-needs(); } }
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                Text {
+                    text: "Needs you";
+                    color: root.needs > 0 ? Look.text : Look.dim;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.needs > 0: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 20px;
+                        width: max(22px, count.preferred-width + 12px);
+                        border-radius: 10px;
+                        background: Look.warn;
+                        count := Text { text: root.needs; color: Look.side; font-size: 12px; font-weight: 700; }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Look.line; }
+        ListView {
+            vertical-stretch: 1;
+            for s in root.sessions: Row {
+                s: s;
+                selected: s.id == root.selected;
+                choose => { root.choose(s.id); }
+                fold => { root.fold(s.id); }
+            }
+        }
+        HorizontalLayout {
+            padding: 10px;
+            Button { text: "New orchestrator"; clicked => { root.new(); } }
+        }
+        if root.account != "": VerticalLayout {
+            padding: 12px;
+            padding-top: 0px;
+            Text { text: root.account; color: Look.dim; font-size: 11px; wrap: word-wrap; }
+            if root.signed-in-as != "": Text { text: root.signed-in-as; color: Look.dim; font-size: 11px; overflow: elide; }
+        }
+    }
+}

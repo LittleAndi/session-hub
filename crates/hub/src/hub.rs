@@ -1,0 +1,1800 @@
+//! The hub itself: one thread that owns every session and handles one message at a time.
+//!
+//! Requests from windows, lines from Claude Code and the ends of processes all arrive in the same queue, so nothing
+//! is shared and nothing polls. Whatever takes time, such as waiting for a process to end, happens on other threads.
+use crate::launch::Launch;
+use crate::log::Log;
+use crate::process::{Output, Process};
+use crate::roles::{MARK, instructions};
+use crate::store::{KINDS, Record, Report, Store, VERSION};
+use crate::terminal::is_open;
+use crate::tools::{Call, Desk, Tools, settings};
+use crate::worktree::{Worktree, make, name_for, remove_if_merged};
+use hub_core::account::{Account, api_key};
+use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
+use hub_core::commands::{Command, commands_of};
+use hub_core::conversation::{Item, Kind, items_of, read_transcript};
+use hub_core::plan::{Plan, Start};
+use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State, Update};
+pub use hub_core::wire::NewSession;
+use hub_core::wire::{Answer as Chosen, Outcome, Request};
+use serde_json::{Value, json};
+use std::fs::File;
+use std::io::{BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+/// How long a session gets to end by itself. Claude Code saves its transcript meanwhile.
+const TIME_TO_END: Duration = Duration::from_secs(8);
+
+/// A process holds about 250 MB on Windows, and starting it again takes a few seconds.
+pub const IDLE: Duration = Duration::from_secs(10 * 60);
+
+/// How many sessions that orchestrators have started may have a process at once.
+pub const SESSIONS: usize = 4;
+
+/// How long Claude Code gets to say what is open in terminals. A window gives up on the hub after longer than this.
+const TIME_TO_LOOK: Duration = Duration::from_secs(8);
+
+/// After this many tries a turn that never finishes is left to the person.
+const TRIES: u32 = 3;
+
+pub struct Config {
+    /// The hub's own files.
+    pub data: PathBuf,
+    /// Another program than the `claude` on PATH, for tests.
+    pub claude: Option<PathBuf>,
+    /// Another folder than `~/.claude`, for tests.
+    pub claude_config: Option<PathBuf>,
+    /// How long a session may do nothing before its process is ended to free the memory.
+    pub idle: Duration,
+    /// How many sessions besides the orchestrators may have a process at once, over all of them.
+    pub sessions: usize,
+}
+
+#[derive(Debug)]
+pub enum StartError {
+    /// Two hubs would write the same conversations.
+    AlreadyRunning,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            StartError::AlreadyRunning => write!(f, "A hub is running already."),
+            StartError::Io(e) => write!(f, "The hub could not open its folder: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+const CUT_OFF: &str = "[hub] The hub was restarted in the middle of your turn. A tool call, permission request or \
+question that was open then was cut off. That was not an answer or a refusal from the person. Check what was \
+already done, then continue the same work from there, and ask again for what you still need. If the work was in \
+fact finished, just say so.";
+
+/// The id of the request that every process begins with.
+const INIT: &str = "init";
+/// The id of a request for how much of the subscription is used.
+const USAGE: &str = "usage";
+/// How often to ask for that. It only happens when a session has done something.
+const USAGE_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// What went wrong, in words for the person.
+type Answer<T> = Result<T, String>;
+
+enum Message {
+    Ask(Request, Sender<Outcome>),
+    Subscribe(Window),
+    /// Whose token is this?
+    Role(String, Sender<Option<Role>>),
+    /// From the session with this token.
+    Tool(String, Call, Sender<Answer<String>>),
+    /// From the process with this number.
+    Output(String, u64, Output),
+    /// A worktree for this session is ready. `None` when its folder isn't in a repository.
+    Made(String, Answer<Option<Worktree>>),
+    /// Whether this session's worktree was removed.
+    Removed(String, Answer<bool>),
+    /// Whether this session is still open in a terminal, for the window that wants it back.
+    Looked(String, Answer<bool>, Sender<Outcome>),
+}
+
+/// Takes updates until it says no.
+type Window = Box<dyn FnMut(&Update) -> bool + Send>;
+
+/// Passes the sessions' tool calls to the hub's thread.
+#[derive(Clone)]
+struct ToolDesk(Sender<Message>);
+
+impl Desk for ToolDesk {
+    fn role_of(&self, token: &str) -> Option<Role> {
+        let (tx, rx) = channel();
+        let _ = self.0.send(Message::Role(token.into(), tx));
+        rx.recv().ok().flatten()
+    }
+
+    fn call(&self, token: &str, call: Call) -> Answer<String> {
+        let (tx, rx) = channel();
+        let _ = self.0.send(Message::Tool(token.into(), call, tx));
+        rx.recv().unwrap_or(Err("The hub has stopped.".into()))
+    }
+}
+
+/// A running hub.
+pub struct Hub {
+    queue: Sender<Message>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Hub {
+    pub fn start(config: Config) -> Result<Self, StartError> {
+        std::fs::create_dir_all(&config.data).map_err(StartError::Io)?;
+        let lock = File::create(config.data.join("hub.lock")).map_err(StartError::Io)?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => StartError::AlreadyRunning,
+            std::fs::TryLockError::Error(e) => StartError::Io(e),
+        })?;
+        let (queue, messages) = channel();
+        let tools = Tools::listen().map_err(StartError::Io)?;
+        tools.serve(&ToolDesk(queue.clone()));
+        let mut inner = Inner {
+            log: Log::open(&config.data),
+            store: Store::new(&config.data),
+            config,
+            queue: queue.clone(),
+            sessions: vec![],
+            windows: vec![],
+            processes: 0,
+            quitting: false,
+            account: Account::default(),
+            usage_asked: None,
+            tools,
+            lock,
+        };
+        inner.log.note("hub started");
+        inner.load();
+        let thread = std::thread::spawn(move || {
+            inner.go_on();
+            inner.tidy();
+            inner.run(&messages);
+        });
+        Ok(Hub {
+            queue,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    /// Wait for what comes of a request. For `Quit` that is when the hub begins to end.
+    pub fn ask(&self, request: Request) -> Outcome {
+        let (tx, rx) = channel();
+        let _ = self.queue.send(Message::Ask(request, tx));
+        rx.recv().unwrap_or(Err("The hub has stopped.".into()))
+    }
+
+    /// Everything there is, and then every change, until `window` gives false.
+    pub fn subscribe(&self, window: impl FnMut(&Update) -> bool + Send + 'static) {
+        let _ = self.queue.send(Message::Subscribe(Box::new(window)));
+    }
+
+    /// Returns when the hub has ended.
+    pub fn wait(&self) {
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(t) = thread {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Inner {
+    log: Log,
+    store: Store,
+    config: Config,
+    queue: Sender<Message>,
+    sessions: Vec<Run>,
+    windows: Vec<Window>,
+    /// How many processes have been started, to tell them apart.
+    processes: u64,
+    quitting: bool,
+    account: Account,
+    usage_asked: Option<Instant>,
+    tools: Tools,
+    lock: File,
+}
+
+struct Run {
+    record: Record,
+    /// Says who is calling when the session uses the hub's tools. A new one each time the hub starts.
+    token: String,
+    items: Vec<Item>,
+    /// From the last process that told them.
+    commands: Vec<Command>,
+    /// What Claude is writing. It becomes an item when it is whole.
+    live: String,
+    process: Option<Process>,
+    /// Since when the process has had nothing to do.
+    quiet_since: Instant,
+    /// Commands and the like that run on in the process between turns.
+    background: usize,
+    /// It has set itself a timer, which only lives in the process.
+    timer: bool,
+    /// Settings that Claude Code hasn't agreed to yet: the request's id, and what to go back to if it refuses.
+    unsettled: Vec<(String, Setup)>,
+    /// The number of the last process.
+    number: u64,
+    /// Messages for the next process. They are the last of the record's `unanswered`.
+    waiting: Vec<String>,
+    /// The last hub ended in the middle of a turn, and the next process goes on with it.
+    cut_off: bool,
+    /// Starts whatever the limit says: the person wrote to it, or it is an orchestrator.
+    urgent: bool,
+    /// Git is at work on its worktree, on another thread.
+    git: bool,
+    /// Its folder isn't in a repository, so there is no worktree to make.
+    plain: bool,
+    /// Its process was started with settings that have changed since, and that a running one can't take.
+    outdated: bool,
+    /// Goes to a terminal as soon as its process has ended.
+    to_terminal: bool,
+    /// How long the transcript was when its plan began to wait for a go, if it is in a terminal.
+    gate_from: u64,
+}
+
+impl Inner {
+    fn run(&mut self, messages: &Receiver<Message>) {
+        loop {
+            self.fill_slots();
+            let message = match self.next_sleep() {
+                None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())),
+            };
+            match message {
+                Ok(m) => self.handle(m),
+                Err(RecvTimeoutError::Timeout) => self.put_to_sleep(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if self.quitting && self.sessions.iter().all(|r| r.process.is_none()) {
+                break;
+            }
+        }
+        self.log.note("hub ended");
+        // Closing the file isn't enough where a process that is just being started has a copy of it.
+        let _ = self.lock.unlock();
+    }
+
+    /// When the next idle session is due to have its process ended.
+    fn next_sleep(&self) -> Option<Instant> {
+        let due = self.sessions.iter().filter_map(|r| self.sleeps_at(r));
+        due.min()
+    }
+
+    fn sleeps_at(&self, r: &Run) -> Option<Instant> {
+        let patience = if r.outdated {
+            Duration::ZERO
+        } else {
+            self.config.idle
+        };
+        r.idle_since().map(|s| s + patience)
+    }
+
+    fn put_to_sleep(&mut self) {
+        for at in 0..self.sessions.len() {
+            let due = self.sleeps_at(&self.sessions[at]);
+            if due.is_some_and(|d| d <= Instant::now()) {
+                self.sleep(at, "has been idle, so its process ends");
+            }
+        }
+    }
+
+    /// The conversation goes on in a new process at the next message.
+    fn sleep(&mut self, at: usize, why: &str) {
+        self.note(at, why);
+        if let Some(p) = &mut self.sessions[at].process {
+            p.stop(TIME_TO_END);
+        }
+    }
+
+    /// Start the sessions that wait for their turn, as far as the limit allows.
+    fn fill_slots(&mut self) {
+        let mut queued: Vec<usize> = (0..self.sessions.len())
+            .filter(|&at| self.sessions[at].can_start())
+            .collect();
+        if queued.is_empty() || self.quitting {
+            return;
+        }
+        queued.sort_by_key(|&at| (!self.sessions[at].urgent, self.sessions[at].quiet_since));
+        let mut taken = self.sessions.iter().filter(|r| r.takes_slot()).count();
+        let mut left = 0;
+        for at in queued {
+            let r = &self.sessions[at];
+            if !r.urgent && taken >= self.config.sessions {
+                left += 1;
+                continue;
+            }
+            taken += usize::from(r.is_child());
+            if let Err(e) = self.begin(at) {
+                self.could_not_start(at, &e);
+            }
+        }
+        if left == 0 {
+            return;
+        }
+        // Sessions that have nothing to do make room, the one that has been idle the longest first.
+        let mine = |r: &&Run| r.is_child();
+        let ending = |r: &Run| r.process.as_ref().is_some_and(Process::is_stopping);
+        let ending = self.sessions.iter().filter(mine).filter(|r| ending(r));
+        let wanted = (taken + left).saturating_sub(self.config.sessions + ending.count());
+        let mut idle: Vec<(Instant, usize)> = (0..self.sessions.len())
+            .filter(|&at| self.sessions[at].is_child())
+            .filter_map(|at| Some((self.sessions[at].idle_since()?, at)))
+            .collect();
+        idle.sort();
+        for (_, at) in idle.into_iter().take(wanted) {
+            self.sleep(at, "is idle and makes room for another");
+        }
+    }
+
+    /// It's a queued session's turn.
+    fn begin(&mut self, at: usize) -> Answer<()> {
+        if self.needs_worktree(at) {
+            let s = &self.sessions[at].record.session;
+            let (id, name) = (s.id.clone(), name_for(&s.name, &s.id));
+            let folder = self.original_folder(at);
+            let queue = self.queue.clone();
+            self.sessions[at].git = true;
+            std::thread::spawn(move || {
+                let made = make(&folder, &name);
+                let _ = queue.send(Message::Made(id, made));
+            });
+            return Ok(());
+        }
+        let known = self.launch(at)?;
+        self.hand_over(at, Some(known));
+        Ok(())
+    }
+
+    /// Its messages are kept, and go along with the next one.
+    fn could_not_start(&mut self, at: usize, why: &str) {
+        self.sessions[at].urgent = false;
+        self.set_state(at, State::Stopped);
+        let title = "The session could not start";
+        self.add(at, vec![Item::new(Kind::Error, title, why)]);
+        self.tell_parent(at, &format!("could not start: {why}"));
+    }
+
+    fn needs_worktree(&self, at: usize) -> bool {
+        let r = &self.sessions[at];
+        let made = r.record.worktree.as_ref();
+        r.record.session.role == Role::Delivery && !r.plain && made.is_none_or(|w| !w.path.is_dir())
+    }
+
+    /// The folder that was asked for, which a delivery's worktree is made from.
+    fn original_folder(&self, at: usize) -> PathBuf {
+        let record = &self.sessions[at].record;
+        let made = record.worktree.as_ref();
+        made.map_or(record.session.folder.clone(), Worktree::original)
+    }
+
+    fn worktree_made(&mut self, at: usize, made: Answer<Option<Worktree>>) {
+        let r = &mut self.sessions[at];
+        r.git = false;
+        match made {
+            Ok(Some(w)) => {
+                r.record.session.folder = w.folder.clone();
+                r.record.worktree = Some(w);
+                self.note(at, "has a worktree");
+                self.changed(at);
+            }
+            Ok(None) => r.plain = true,
+            Err(e) => {
+                self.note(at, "got no worktree");
+                if self.sessions[at].record.session.state == State::Queued {
+                    self.could_not_start(at, &e);
+                }
+            }
+        }
+    }
+
+    /// Remove the worktrees of deliveries that are done, if their work is merged. One that isn't merged yet is tried
+    /// again the next time a delivery ends.
+    fn tidy(&mut self) {
+        for r in self.sessions.iter_mut().filter(|r| r.is_done()) {
+            let Some(w) = r.record.worktree.clone().filter(|w| w.path.is_dir()) else {
+                continue;
+            };
+            r.git = true;
+            let (id, queue) = (r.record.session.id.clone(), self.queue.clone());
+            std::thread::spawn(move || {
+                let _ = queue.send(Message::Removed(id, remove_if_merged(&w)));
+            });
+        }
+    }
+
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::Ask(Request::FromTerminal { session }, reply) => {
+                if let Err(e) = self.look(&session, &reply) {
+                    let _ = reply.send(Err(e));
+                }
+            }
+            Message::Looked(id, open, reply) => {
+                let back = self
+                    .find(&id)
+                    .and_then(|at| self.take_from_terminal(at, open));
+                let _ = reply.send(back.map(|()| None));
+            }
+            Message::Ask(request, reply) => {
+                let outcome = self.ask(request);
+                // Nobody may be waiting for it any more, which is fine.
+                let _ = reply.send(outcome);
+            }
+            Message::Subscribe(mut window) => {
+                let commands = self.sessions.iter().filter(|r| !r.commands.is_empty());
+                let mut commands = commands.map(Run::told_commands);
+                let account = self.account.clone();
+                if (account == Account::default() || window(&Update::Account { account }))
+                    && self.sessions.iter().all(|r| window(&r.whole()))
+                    && commands.all(|c| window(&c))
+                {
+                    self.windows.push(window);
+                }
+            }
+            Message::Role(token, reply) => {
+                let at = self.with_token(&token);
+                let _ = reply.send(at.map(|at| self.sessions[at].record.session.role));
+            }
+            Message::Tool(token, call, reply) => {
+                let me = self
+                    .with_token(&token)
+                    .ok_or("There is no such session.".into());
+                let _ = reply.send(me.and_then(|me| self.tool(me, &call)));
+            }
+            Message::Made(id, made) => {
+                if let Ok(at) = self.find(&id) {
+                    self.worktree_made(at, made);
+                }
+            }
+            Message::Removed(id, removed) => {
+                if let Ok(at) = self.find(&id) {
+                    self.sessions[at].git = false;
+                    match removed {
+                        Ok(true) => self.note(at, "is merged, so its worktree is removed"),
+                        Ok(false) => {}
+                        // What git says can have the person's own words in it.
+                        Err(_) => self.note(at, "has a worktree that could not be removed"),
+                    }
+                }
+            }
+            Message::Output(id, number, output) => {
+                if let Ok(at) = self.find(&id)
+                    && self.sessions[at].number == number
+                {
+                    match output {
+                        Output::Line(v) => self.line(at, &v),
+                        Output::Ended { why } => self.ended(at, &why),
+                    }
+                }
+            }
+        }
+    }
+
+    fn ask(&mut self, request: Request) -> Outcome {
+        match request {
+            Request::Create(new) => return self.create(new).map(Some),
+            Request::Send { session, text } => {
+                let at = self.find(&session)?;
+                self.send(at, Kind::User, &text)?;
+                self.pass_on_reports(at);
+            }
+            Request::Answer {
+                session,
+                need,
+                answer,
+            } => {
+                let at = self.find(&session)?;
+                self.answer(at, &need, &answer)?;
+            }
+            Request::Configure {
+                session,
+                setup,
+                for_sessions,
+            } => {
+                let at = self.find(&session)?;
+                self.configure(at, setup, for_sessions)?;
+            }
+            Request::Repos { session, repos } => {
+                let at = self.find(&session)?;
+                self.set_repos(at, repos)?;
+            }
+            Request::Go { session, answers } => {
+                let at = self.find(&session)?;
+                self.go(at, &answers)?;
+            }
+            Request::PutAway { session, away } => {
+                let at = self.find(&session)?;
+                self.put_away(at, away)?;
+            }
+            Request::Interrupt { session } => {
+                let at = self.find(&session)?;
+                self.interrupt(at);
+            }
+            Request::Stop { session } => {
+                let at = self.find(&session)?;
+                self.stop(at);
+            }
+            Request::Wake { session } => {
+                let at = self.find(&session)?;
+                self.wake(at)?;
+            }
+            Request::ToTerminal { session } => {
+                let at = self.find(&session)?;
+                return self.leave_to_terminal(at).map(Some);
+            }
+            // Takes too long for this thread, so `handle` has it.
+            Request::FromTerminal { .. } => {}
+            Request::Ping => {}
+            Request::Quit => {
+                self.log.note("hub is ending");
+                self.quitting = true;
+                self.tell(&Update::Ending);
+                (0..self.sessions.len()).for_each(|at| self.stop(at));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find(&self, id: &str) -> Answer<usize> {
+        let at = self.sessions.iter().position(|r| r.record.session.id == id);
+        at.ok_or("There is no such session.".into())
+    }
+
+    fn tell(&mut self, update: &Update) {
+        self.windows.retain_mut(|w| w(update));
+    }
+
+    /// Something other than the conversation changed.
+    fn changed(&mut self, at: usize) {
+        self.save(at);
+        let session = self.sessions[at].record.session.clone();
+        self.tell(&Update::Changed { session });
+    }
+
+    fn save(&mut self, at: usize) {
+        if let Err(e) = self.store.save(&self.sessions[at].record) {
+            self.note(at, &format!("could not be saved: {e}"));
+        }
+    }
+
+    /// Take over what the last hub left.
+    fn load(&mut self) {
+        let (found, problems) = self.store.load();
+        for p in problems {
+            self.log.note(&p);
+        }
+        for (mut record, items) in found {
+            record.session.needs.clear();
+            if record.session.state != State::Terminal {
+                record.session.state = State::Stopped;
+            }
+            let commands = self.store.commands(&record.session.id);
+            self.sessions.push(Run {
+                commands,
+                ..Run::new(record, items)
+            });
+        }
+        let n = self.sessions.len();
+        self.log.note(&format!("sessions found: {n}"));
+    }
+
+    /// Go on with the turns that the last hub's end cut off, so that nobody has to notice and ask.
+    fn go_on(&mut self) {
+        for at in 0..self.sessions.len() {
+            if !self.sessions[at].record.in_turn {
+                continue;
+            }
+            if self.sessions[at].record.session.state == State::Terminal {
+                continue;
+            }
+            if self.sessions[at].record.resumed >= TRIES {
+                self.note(at, "was cut off too many times in a row");
+                self.sessions[at].record.in_turn = false;
+                self.save(at);
+                let why = format!(
+                    "The hub has ended {TRIES} times in the middle of this turn, so it isn't tried again by itself. \
+                     Write something to go on."
+                );
+                self.add(
+                    at,
+                    vec![Item::new(Kind::Error, "The work was cut off", why)],
+                );
+                continue;
+            }
+            self.note(at, "goes on with a turn that was cut off");
+            let r = &mut self.sessions[at];
+            (r.cut_off, r.urgent) = (true, !r.is_child());
+            self.set_state(at, State::Queued);
+        }
+    }
+
+    /// Give a process everything that waits for it. `known` is for one that was just started, and says whether
+    /// Claude has the conversation from before.
+    fn hand_over(&mut self, at: usize, known: Option<bool>) {
+        let r = &mut self.sessions[at];
+        r.urgent = false;
+        let waiting = std::mem::take(&mut r.waiting);
+        let mut texts = vec![];
+        if std::mem::take(&mut r.cut_off) {
+            let before = r.record.unanswered.len().saturating_sub(waiting.len());
+            texts = r.record.unanswered[..before].to_vec();
+            r.record.resumed += 1;
+            if known == Some(true) {
+                let transcript =
+                    transcript_in(&self.projects(), &self.sessions[at].record.session.id);
+                let mut given = transcript
+                    .and_then(|t| messages_given(&t).ok())
+                    .unwrap_or_default();
+                texts.retain(|text| {
+                    // A command is written down in another form, and must not run twice.
+                    if text.starts_with('/') {
+                        return false;
+                    }
+                    let found = given.iter().rposition(|g| g == text);
+                    found.map(|i| given.swap_remove(i)).is_none()
+                });
+                texts.insert(0, CUT_OFF.into());
+                self.add(at, vec![Item::new(Kind::Report, "", CUT_OFF)]);
+            }
+            self.save(at);
+        }
+        texts.extend(waiting);
+        // It may have been stopped before it got its brief.
+        let brief = &self.sessions[at].record.brief;
+        if known == Some(false) && !brief.is_empty() && !texts.iter().any(|t| t.ends_with(brief)) {
+            texts.insert(0, self.brief_for(at));
+        }
+        texts.iter().for_each(|t| self.sessions[at].say(t));
+        if self.sessions[at].record.session.needs.is_empty() {
+            self.set_state(at, State::Working);
+        }
+    }
+
+    fn brief_for(&self, at: usize) -> String {
+        let record = &self.sessions[at].record;
+        let parent = record
+            .session
+            .parent
+            .as_ref()
+            .and_then(|p| self.find(p).ok());
+        let from = parent.map_or("", |p| &self.sessions[p].record.session.name);
+        format!(
+            "{MARK} Brief from the orchestrator {from}:\n\n{}",
+            record.brief
+        )
+    }
+
+    fn projects(&self) -> PathBuf {
+        let config = self.config.claude_config.as_ref();
+        config.map_or_else(projects_dir, |c| c.join("projects"))
+    }
+
+    fn set_state(&mut self, at: usize, state: State) {
+        self.sessions[at].quiet_since = Instant::now();
+        if self.sessions[at].record.session.state != state {
+            self.sessions[at].record.session.state = state;
+            self.changed(at);
+        }
+    }
+
+    fn add(&mut self, at: usize, items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
+        let r = &mut self.sessions[at];
+        r.items.extend(items.iter().cloned());
+        r.live.clear();
+        let id = r.record.session.id.clone();
+        if let Err(e) = self.store.append(&id, &items) {
+            self.note(at, &format!("conversation could not be saved: {e}"));
+        }
+        self.tell(&Update::Items { id, items });
+    }
+
+    /// A line about a session in the log. The name is the person's own words, so the id has to do.
+    fn note(&mut self, at: usize, what: &str) {
+        let s = &self.sessions[at].record.session;
+        let what = format!("{:?} {}: {what}", s.role, &s.id[..8]).to_lowercase();
+        self.log.note(&what);
+    }
+
+    fn create(&mut self, new: NewSession) -> Answer<String> {
+        let name = new.name.trim();
+        if name.is_empty() || name.chars().count() > 60 || name.contains(char::is_control) {
+            return Err("Give the session a name of at most 60 characters.".into());
+        }
+        if !new.folder.is_dir() {
+            return Err(format!("There is no folder {}.", new.folder.display()));
+        }
+        check_setups(&new.setup, new.for_sessions.as_ref())?;
+        if let Some(p) = &new.parent {
+            self.find(p)?;
+        }
+        let id = Uuid::new_v4().to_string();
+        let record = Record {
+            version: VERSION,
+            created: now(),
+            session: Session {
+                id: id.clone(),
+                name: name.into(),
+                role: new.role,
+                parent: new.parent,
+                folder: new.folder,
+                repos: vec![],
+                setup: new.setup,
+                for_sessions: new.for_sessions,
+                actual: None,
+                state: State::Stopped,
+                reported: None,
+                plan: None,
+                item: None,
+                put_away: false,
+                needs: vec![],
+            },
+            worktree: None,
+            brief: new.brief,
+            reports: vec![],
+            in_turn: false,
+            unanswered: vec![],
+            resumed: 0,
+            transcript_length: 0,
+        };
+        let saved = self.store.save(&record);
+        saved.map_err(|e| format!("The session could not be saved: {e}"))?;
+        let run = Run::new(record, vec![]);
+        self.tell(&run.whole());
+        self.sessions.push(run);
+        self.note(self.sessions.len() - 1, "created");
+        Ok(id)
+    }
+
+    /// From the person, or passed on by the hub when `kind` is a report.
+    fn send(&mut self, at: usize, kind: Kind, text: &str) -> Answer<()> {
+        if self.quitting {
+            return Err("The hub is ending.".into());
+        }
+        if text.trim().is_empty() {
+            return Err("There is nothing to send.".into());
+        }
+        if self.sessions[at].record.session.state == State::Terminal {
+            return Err("The session is open in a terminal.".into());
+        }
+        let r = &mut self.sessions[at];
+        let running = r.process.as_ref().is_some_and(|p| !p.is_stopping());
+        r.urgent |= !running && (kind == Kind::User || !r.is_child());
+        let known =
+            if !running && r.urgent && r.process.is_none() && !r.git && !self.needs_worktree(at) {
+                // At once, so that the person hears of it if it can't be done.
+                Some(self.launch(at)?)
+            } else {
+                None
+            };
+        let record = &mut self.sessions[at].record;
+        record.in_turn = true;
+        record.session.put_away = false;
+        let plan = record.session.plan.as_mut();
+        if let Some(gate) = plan.and_then(|p| p.gate.as_mut())
+            && kind == Kind::User
+        {
+            gate.heard = true;
+        }
+        record.unanswered.push(text.into());
+        self.sessions[at].waiting.push(text.into());
+        self.save(at);
+        self.add(at, vec![Item::new(kind, "", text)]);
+        if running || known.is_some() {
+            self.hand_over(at, known);
+        } else {
+            self.set_state(at, State::Queued);
+        }
+        Ok(())
+    }
+
+    /// The repositories besides its own folder.
+    fn set_repos(&mut self, at: usize, repos: Vec<PathBuf>) -> Answer<()> {
+        if self.sessions[at].is_child() {
+            return Err("Only an orchestrator has several repositories.".into());
+        }
+        if let Some(gone) = repos.iter().find(|f| !f.is_dir()) {
+            return Err(format!("There is no folder {}.", gone.display()));
+        }
+        let r = &mut self.sessions[at];
+        r.record.session.repos = repos;
+        // Claude Code only takes them when it starts.
+        r.outdated = r.process.is_some();
+        self.changed(at);
+        Ok(())
+    }
+
+    /// The person agrees to the plan.
+    fn go(&mut self, at: usize, answers: &[String]) -> Answer<()> {
+        let plan = self.sessions[at].record.session.plan.as_ref();
+        let gate = plan.and_then(|p| p.gate.as_ref());
+        let gate = gate.ok_or("The plan doesn't wait for you any more.")?;
+        let given = answers.iter().filter(|a| !a.trim().is_empty()).count();
+        if given != gate.questions.len() || given != answers.len() {
+            return Err("Answer every question in the plan first.".into());
+        }
+        let mut text = String::from("Go ahead with the plan.");
+        for (question, answer) in gate.questions.iter().zip(answers) {
+            text += &format!("\n\n{question}\n{}", answer.trim());
+        }
+        self.send(at, Kind::User, &text)?;
+        if let Some(plan) = &mut self.sessions[at].record.session.plan {
+            plan.gate = None;
+        }
+        self.changed(at);
+        Ok(())
+    }
+
+    /// An orchestrator sets, changes or clears its plan.
+    fn set_plan(&mut self, me: usize, input: &Value) -> Answer<String> {
+        let mut new = match input["clear"] == true {
+            true => None,
+            false => Some(Plan::read(input)?),
+        };
+        let heard = self.heard_in_terminal(me);
+        let old = self.sessions[me].record.session.plan.as_ref();
+        let unheard = old.and_then(|p| p.gate.clone());
+        let unheard = unheard.filter(|g| !g.heard && !heard);
+        let first = unheard.is_none();
+        let gate = new.as_mut().and_then(|p| p.gate.as_mut());
+        let waits = gate.is_some();
+        match (gate, unheard) {
+            (Some(gate), old) => gate.since = old.map_or_else(now, |o| o.since),
+            // Otherwise it could approve its own plan.
+            (None, Some(_)) => {
+                return Err("The plan waits for the person's go, and they haven't said anything yet. Until then \
+                            keep waiting_for_go set."
+                    .into());
+            }
+            (None, None) => {}
+        }
+        self.sessions[me].record.session.plan = new;
+        if first && self.sessions[me].record.session.state == State::Terminal {
+            self.sessions[me].gate_from = self.transcript_length(me);
+        }
+        self.changed(me);
+        Ok(if waits {
+            "The person sees the plan. Deliveries can't start before their go, so end your turn. Their answer \
+             arrives as a message."
+        } else {
+            "The plan is saved."
+        }
+        .into())
+    }
+
+    fn put_away(&mut self, at: usize, away: bool) -> Answer<()> {
+        if self.sessions[at].is_child() {
+            return Err("Only an orchestrator can be put away.".into());
+        }
+        self.sessions[at].record.session.put_away = away;
+        self.changed(at);
+        if away {
+            let id = Some(self.sessions[at].record.session.id.clone());
+            for one in 0..self.sessions.len() {
+                if one == at || self.sessions[one].record.session.parent == id {
+                    self.stop(one);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn configure(&mut self, at: usize, setup: Setup, for_sessions: Option<Setup>) -> Answer<()> {
+        check_setups(&setup, for_sessions.as_ref())?;
+        let r = &mut self.sessions[at];
+        r.record.session.for_sessions = for_sessions;
+        let before = std::mem::replace(&mut r.record.session.setup, setup.clone());
+        let mut asked = vec![];
+        if setup.model != before.model {
+            asked.push(json!({"subtype":"set_model","model":setup.model}));
+        }
+        if setup.mode != before.mode {
+            asked.push(json!({"subtype":"set_permission_mode","mode":setup.mode.word()}));
+        }
+        // Without a process there is nobody to ask, and the next one starts with it.
+        for request in asked.into_iter().filter(|_| r.process.is_some()) {
+            let id = Uuid::new_v4().to_string();
+            r.write(&json!({"type":"control_request","request_id":id,"request":request}));
+            r.unsettled.push((id, before.clone()));
+        }
+        self.changed(at);
+        Ok(())
+    }
+
+    /// So that its commands are known before the first message. The answer tells them to the windows.
+    fn wake(&mut self, at: usize) -> Answer<()> {
+        let r = &self.sessions[at];
+        let asleep = r.process.is_none() && r.record.session.state == State::Stopped;
+        if asleep && !r.is_child() && !self.quitting {
+            self.launch(at)?;
+            self.set_state(at, State::Idle);
+        }
+        Ok(())
+    }
+
+    fn learn_account(&mut self, learn: impl FnOnce(&mut Account)) {
+        let before = self.account.clone();
+        learn(&mut self.account);
+        if self.account != before {
+            let account = self.account.clone();
+            self.tell(&Update::Account { account });
+        }
+    }
+
+    fn ask_usage(&mut self, at: usize) {
+        if self.usage_asked.is_some_and(|t| t.elapsed() < USAGE_AGE) {
+            return;
+        }
+        self.usage_asked = Some(Instant::now());
+        // Without the last part it would read through every conversation of the week.
+        let request = json!({"subtype":"get_usage","skip_behaviors":true});
+        self.sessions[at]
+            .write(&json!({"type":"control_request","request_id":USAGE,"request":request}));
+    }
+
+    fn learn_commands(&mut self, at: usize, answer: &Value) {
+        let all = commands_of(answer);
+        if all.is_empty() || all == self.sessions[at].commands {
+            return;
+        }
+        self.sessions[at].commands = all;
+        let r = &self.sessions[at];
+        let (saved, told) = (
+            self.store.save_commands(&r.record.session.id, &r.commands),
+            r.told_commands(),
+        );
+        if let Err(e) = saved {
+            self.note(at, &format!("commands could not be saved: {e}"));
+        }
+        self.tell(&told);
+    }
+
+    fn setting_answered(&mut self, at: usize, response: &Value) {
+        if response["request_id"] == INIT {
+            self.learn_account(|a| a.signed_in(&response["response"]));
+            self.learn_commands(at, &response["response"]);
+            return self.ask_usage(at);
+        }
+        if response["request_id"] == USAGE {
+            return self.learn_account(|a| a.used(&response["response"]));
+        }
+        let r = &mut self.sessions[at];
+        let place = r
+            .unsettled
+            .iter()
+            .position(|(id, _)| response["request_id"] == id.as_str());
+        let Some(place) = place else { return };
+        let (_, before) = r.unsettled.remove(place);
+        if response["subtype"] != "error" {
+            return;
+        }
+        // Otherwise the next process would start with what this one refused.
+        r.record.session.setup = before;
+        self.changed(at);
+        let why = response["error"]
+            .as_str()
+            .unwrap_or("Claude Code didn't say why.");
+        self.add(
+            at,
+            vec![Item::new(Kind::Error, "The setting was not changed", why)],
+        );
+    }
+
+    /// Claude Code says what it runs with, which can be another thing than what was asked for.
+    fn runs_with(&mut self, at: usize, v: &Value) {
+        let session = &mut self.sessions[at].record.session;
+        let mut actual = session.actual.clone().unwrap_or_default();
+        if let Some(model) = v["model"].as_str() {
+            actual.model = model.into();
+        }
+        if let Some(mode) = v["permissionMode"].as_str() {
+            let manual = mode == "default";
+            actual.mode = if manual { Mode::Manual.word() } else { mode }.into();
+        }
+        if v["subtype"] == "init" {
+            actual.key = api_key(v);
+        }
+        if session.actual.as_ref() != Some(&actual) {
+            session.actual = Some(actual);
+            self.changed(at);
+        }
+    }
+
+    fn interrupt(&mut self, at: usize) {
+        self.sessions[at].write(
+            &json!({"type":"control_request","request_id":Uuid::new_v4().to_string(),
+            "request":{"subtype":"interrupt"}}),
+        );
+    }
+
+    fn stop(&mut self, at: usize) {
+        let r = &mut self.sessions[at];
+        // Said to a session that was still ending, so nobody waits for it.
+        r.waiting.clear();
+        (r.cut_off, r.urgent) = (false, false);
+        if !self.quitting {
+            // The person wants it to end. When the hub ends, the next one goes on.
+            r.record.in_turn = false;
+            r.record.unanswered.clear();
+            self.save(at);
+        }
+        let r = &mut self.sessions[at];
+        if r.process.as_ref().is_none_or(Process::is_stopping) {
+            if r.record.session.state == State::Queued {
+                self.set_state(at, State::Stopped);
+            }
+            return;
+        }
+        self.note(at, "asked to end");
+        if self.sessions[at].record.session.state != State::Idle {
+            // Left to finish, it would work on with nobody to ask.
+            self.interrupt(at);
+        }
+        let process = self.sessions[at].process.as_mut();
+        process.expect("checked above").stop(TIME_TO_END);
+    }
+
+    /// Say what to run in a terminal, and leave the session alone from when its process has ended.
+    fn leave_to_terminal(&mut self, at: usize) -> Answer<String> {
+        let r = &self.sessions[at];
+        match r.record.session.state {
+            State::Terminal => return Err("It is open in a terminal already.".into()),
+            State::Stopped | State::Idle if r.waiting.is_empty() && !r.git => {}
+            _ => return Err("Wait until the turn has ended, then open it in a terminal.".into()),
+        }
+        if self.quitting {
+            return Err("The hub is ending.".into());
+        }
+        if transcript_in(&self.projects(), &r.record.session.id).is_none() {
+            return Err("There is no conversation to open yet. Write something first.".into());
+        }
+        let mut run = self.with_launch(at, |l| l.in_terminal())?;
+        run.config = self.config.claude_config.clone();
+        let run = serde_json::to_string(&run).map_err(|e| e.to_string())?;
+        // Two processes must never write one conversation.
+        if self.sessions[at].process.is_some() {
+            self.sessions[at].to_terminal = true;
+            self.sleep(at, "goes to a terminal, so its process ends");
+        } else {
+            self.now_in_terminal(at);
+        }
+        Ok(run)
+    }
+
+    fn now_in_terminal(&mut self, at: usize) {
+        let length = self.transcript_length(at);
+        let r = &mut self.sessions[at];
+        (r.record.transcript_length, r.gate_from) = (length, length);
+        self.note(at, "is left to a terminal");
+        self.set_state(at, State::Terminal);
+    }
+
+    fn transcript_length(&self, at: usize) -> u64 {
+        let transcript = transcript_in(&self.projects(), &self.sessions[at].record.session.id);
+        let about = transcript.and_then(|t| t.metadata().ok());
+        about.map_or(0, |m| m.len())
+    }
+
+    /// What Claude Code has written down since the transcript had this length.
+    fn said_since(&self, at: usize, length: u64) -> Vec<Item> {
+        let transcript = transcript_in(&self.projects(), &self.sessions[at].record.session.id);
+        let new = transcript.and_then(|t| {
+            let mut file = File::open(t).ok()?;
+            file.seek(SeekFrom::Start(length)).ok()?;
+            Some(read_transcript(BufReader::new(file)))
+        });
+        new.unwrap_or_default()
+    }
+
+    /// In a terminal the hub doesn't hear the person, but the transcript tells.
+    fn heard_in_terminal(&self, at: usize) -> bool {
+        let r = &self.sessions[at];
+        r.record.session.state == State::Terminal
+            && has_the_person(&self.said_since(at, r.gate_from))
+    }
+
+    /// Find out on another thread whether a session is still open in a terminal.
+    fn look(&self, session: &str, reply: &Sender<Outcome>) -> Answer<()> {
+        let at = self.find(session)?;
+        if self.sessions[at].record.session.state != State::Terminal {
+            return Err("It isn't open in a terminal.".into());
+        }
+        let claude = self.claude()?;
+        let config = self.config.claude_config.clone();
+        let (id, queue, reply) = (session.to_string(), self.queue.clone(), reply.clone());
+        std::thread::spawn(move || {
+            let open = is_open(&claude, config.as_deref(), &id, TIME_TO_LOOK);
+            let _ = queue.send(Message::Looked(id, open, reply));
+        });
+        Ok(())
+    }
+
+    fn take_from_terminal(&mut self, at: usize, open: Answer<bool>) -> Answer<()> {
+        if self.sessions[at].record.session.state != State::Terminal {
+            return Ok(()); // asked for twice
+        }
+        if open? {
+            return Err("It is still open in the terminal. Type /exit there first.".into());
+        }
+        let new = self.said_since(at, self.sessions[at].record.transcript_length);
+        let heard = self.heard_in_terminal(at);
+        let plan = self.sessions[at].record.session.plan.as_mut();
+        if let Some(gate) = plan.and_then(|p| p.gate.as_mut()) {
+            gate.heard |= heard;
+        }
+        self.note(at, "is back from a terminal");
+        if !new.is_empty() {
+            self.add(at, vec![Item::new(Kind::Note, "", "In a terminal")]);
+            self.add(at, new);
+        }
+        self.set_state(at, State::Stopped);
+        self.pass_on_reports(at);
+        if self.sessions[at].is_done() {
+            self.tidy();
+        }
+        Ok(())
+    }
+
+    fn claude(&self) -> Answer<PathBuf> {
+        let claude = self.config.claude.clone().or_else(claude_path);
+        claude.ok_or("Claude Code was not found on PATH.".into())
+    }
+
+    /// Write the files that a session starts with, and give what it is started from.
+    fn with_launch<T>(&self, at: usize, then: impl FnOnce(Launch) -> T) -> Answer<T> {
+        let r = &self.sessions[at];
+        if !r.record.session.folder.is_dir() {
+            return Err(format!(
+                "The folder {} is gone.",
+                r.record.session.folder.display()
+            ));
+        }
+        let claude = self.claude()?;
+        let id = &r.record.session.id;
+        let settings = settings(self.tools.port, &r.token);
+        let own = self.store.folder_of(id);
+        let (role_file, mcp_file) = (own.join("role.txt"), own.join("mcp.json"));
+        std::fs::write(
+            &role_file,
+            instructions(&r.record.session, r.record.worktree.is_some()),
+        )
+        .and_then(|()| std::fs::write(&mcp_file, settings.to_string()))
+        .map_err(|e| format!("The session's files could not be written: {e}"))?;
+
+        Ok(then(Launch {
+            claude: &claude,
+            session: id.parse().expect("made from a Uuid"),
+            resume: transcript_in(&self.projects(), id).is_some(),
+            name: &r.record.session.name,
+            folder: &r.record.session.folder,
+            more_folders: &r.record.session.repos,
+            model: &r.record.session.setup.model,
+            permission_mode: r.record.session.setup.mode.word(),
+            role_file: &role_file,
+            mcp_file: &mcp_file,
+        }))
+    }
+
+    /// Start a process. True when Claude has the conversation from before.
+    fn launch(&mut self, at: usize) -> Answer<bool> {
+        let (mut command, resume) = self.with_launch(at, |l| (l.command(), l.resume))?;
+        let id = self.sessions[at].record.session.id.clone();
+        if let Some(c) = &self.config.claude_config {
+            command.env("CLAUDE_CONFIG_DIR", c);
+        }
+
+        self.processes += 1;
+        let (number, queue) = (self.processes, self.queue.clone());
+        let process = Process::start(command, move |o| {
+            let _ = queue.send(Message::Output(id.clone(), number, o));
+        });
+        let process = process.map_err(|e| {
+            self.note(at, &format!("did not start: {e}"));
+            format!("Claude Code did not start: {e}")
+        })?;
+        let how = if resume { "resumed" } else { "started" };
+        self.note(at, &format!("{how} as process {}", process.pid));
+        let r = &mut self.sessions[at];
+        r.number = number;
+        r.process = Some(process);
+        (r.background, r.timer, r.outdated) = (0, false, false);
+        r.unsettled.clear();
+        r.write(
+            &json!({"type":"control_request","request_id":INIT,"request":{"subtype":"initialize"}}),
+        );
+        Ok(resume)
+    }
+
+    fn ended(&mut self, at: usize, why: &str) {
+        let r = &mut self.sessions[at];
+        let asked_to = r.process.take().is_some_and(|p| p.is_stopping());
+        r.live.clear();
+        r.record.session.needs.clear();
+        // Something was said to it while it was ending.
+        let more = !r.waiting.is_empty();
+        r.record.session.state = if more { State::Queued } else { State::Stopped };
+        let to_terminal = std::mem::take(&mut r.to_terminal) && !more;
+        self.changed(at);
+        // The rest of `why` is the error output, which may quote the conversation.
+        let how = why.lines().next().unwrap_or("");
+        if asked_to {
+            self.note(at, &format!("ended, {how}"));
+        } else {
+            self.note(at, &format!("ended by itself, {how}"));
+            self.sessions[at].record.in_turn = false;
+            self.sessions[at].record.unanswered.clear();
+            self.save(at);
+            self.add(at, vec![Item::new(Kind::Error, "Claude stopped", why)]);
+            self.tell_parent(at, "stopped unexpectedly");
+        }
+        if to_terminal && !self.quitting {
+            self.now_in_terminal(at);
+        }
+        if self.sessions[at].is_done() && !self.quitting {
+            self.tidy();
+        }
+    }
+
+    /// One line from Claude Code.
+    fn line(&mut self, at: usize, v: &Value) {
+        match v["type"].as_str().unwrap_or("") {
+            // Every turn begins with one, also a turn that Claude Code starts itself.
+            "system" if v["subtype"] == "init" => {
+                self.check_tools(at, v);
+                self.runs_with(at, v);
+                self.sessions[at].record.in_turn = true;
+                self.set_state(at, State::Working);
+            }
+            "system" if v["permissionMode"].is_string() => self.runs_with(at, v),
+            "control_response" => self.setting_answered(at, &v["response"]),
+            "system" if v["subtype"] == "background_tasks_changed" => {
+                let r = &mut self.sessions[at];
+                r.background = v["tasks"].as_array().map_or(0, Vec::len);
+                r.quiet_since = Instant::now();
+            }
+            "stream_event" if v["parent_tool_use_id"].is_null() => {
+                if let Some(more) = v["event"]["delta"]["text"].as_str() {
+                    let r = &mut self.sessions[at];
+                    r.live.push_str(more);
+                    let id = r.record.session.id.clone();
+                    self.tell(&Update::Live {
+                        id,
+                        more: more.into(),
+                    });
+                }
+            }
+            "assistant" | "user" => {
+                let blocks = v["message"]["content"].as_array().into_iter().flatten();
+                for b in blocks.filter(|b| b["type"] == "tool_use") {
+                    match b["name"].as_str() {
+                        Some("ScheduleWakeup") => {
+                            self.sessions[at].timer = b["input"]["stop"] != true
+                        }
+                        Some("CronCreate") => self.sessions[at].timer = true,
+                        _ => {}
+                    }
+                }
+                self.add(at, items_of(v));
+            }
+            "control_request" => self.request(at, v),
+            "control_cancel_request" => {
+                let needs = &mut self.sessions[at].record.session.needs;
+                needs.retain(|n| v["request_id"] != n.id.as_str());
+                if needs.is_empty() {
+                    self.sessions[at].record.session.state = State::Working;
+                }
+                self.changed(at);
+            }
+            "rate_limit_event" => self.learn_account(|a| a.told(&v["rate_limit_info"])),
+            "result" => {
+                self.turn_ended(at, v);
+                self.ask_usage(at);
+            }
+            _ => {}
+        }
+    }
+
+    /// Claude Code asks for something. The person answers a permission request or a question.
+    fn request(&mut self, at: usize, v: &Value) {
+        let (id, q) = (v["request_id"].as_str().unwrap_or(""), &v["request"]);
+        let r = &mut self.sessions[at];
+        if q["subtype"] != "can_use_tool" {
+            r.write(&json!({"type":"control_response","response":
+                {"subtype":"error","request_id":id,"error":"not supported by this host"}}));
+            return;
+        }
+        r.record.session.needs.push(Need {
+            id: id.into(),
+            tool: q["tool_name"].as_str().unwrap_or("").into(),
+            input: q["input"].clone(),
+            asked: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros() as u64),
+        });
+        r.record.session.state = State::Waiting;
+        self.changed(at);
+    }
+
+    fn answer(&mut self, at: usize, need: &str, answer: &Chosen) -> Answer<()> {
+        let r = &mut self.sessions[at];
+        let needs = &mut r.record.session.needs;
+        let place = needs.iter().position(|n| n.id == need);
+        let place = place.ok_or("This has been answered or withdrawn already.")?;
+        let need = &needs[place];
+        let fits = match answer {
+            Chosen::Allow => !need.is_question(),
+            Chosen::Choose(answers) => need.is_question() && !answers.is_empty(),
+            Chosen::Refuse => true,
+        };
+        if !fits {
+            return Err("The answer doesn't fit what was asked.".into());
+        }
+        let need = needs.remove(place);
+        if needs.is_empty() {
+            r.record.session.state = State::Working;
+        }
+        let mut input = need.input.clone();
+        let (response, item) = match answer {
+            Chosen::Allow => (
+                json!({"behavior":"allow","updatedInput":input}),
+                Item::new(Kind::Note, "", format!("You allowed {}", need.tool)),
+            ),
+            Chosen::Choose(answers) => {
+                input["answers"] = json!(answers);
+                let said: Vec<_> = answers.iter().map(|(q, a)| format!("{q}\n{a}")).collect();
+                (
+                    json!({"behavior":"allow","updatedInput":input}),
+                    Item::new(Kind::User, "", said.join("\n\n")),
+                )
+            }
+            Chosen::Refuse if need.is_question() => (
+                json!({"behavior":"deny","message":"The person chose not to answer. Go on without it, or ask in another way."}),
+                Item::new(Kind::Note, "", "You didn't answer the question"),
+            ),
+            Chosen::Refuse => (
+                json!({"behavior":"deny","message":"The person refused this."}),
+                Item::new(Kind::Note, "", format!("You refused {}", need.tool)),
+            ),
+        };
+        r.write(&json!({"type":"control_response","response":
+            {"subtype":"success","request_id":need.id,"response":response}}));
+        self.changed(at);
+        self.add(at, vec![item]);
+        Ok(())
+    }
+
+    /// Without the hub's tools a session works on alone, and nobody would know why.
+    fn check_tools(&mut self, at: usize, init: &Value) {
+        let mut servers = init["mcp_servers"].as_array().into_iter().flatten();
+        let connected = servers.any(|s| s["name"] == "hub" && s["status"] == "connected");
+        let title = "The hub's tools are missing";
+        // Every turn begins with this line, so it is only said once in a row.
+        let told = |i: &Item| i.kind == Kind::Error && i.title == title;
+        if !connected && !self.sessions[at].items.iter().any(told) {
+            self.note(at, "did not connect to the hub's tools");
+            let why = "Claude Code did not connect to them, so this session can't start others or report.";
+            self.add(at, vec![Item::new(Kind::Error, title, why)]);
+        }
+    }
+
+    fn with_token(&self, token: &str) -> Option<usize> {
+        self.sessions.iter().position(|r| r.token == token)
+    }
+
+    /// A session of this orchestrator's own, by name.
+    fn child(&self, me: usize, name: &str) -> Answer<usize> {
+        let mine = |r: &Run| {
+            let s = &r.record.session;
+            s.name == name && s.parent.as_ref() == Some(&self.sessions[me].record.session.id)
+        };
+        let at = self.sessions.iter().position(mine);
+        at.ok_or(format!("You have no session named {name}."))
+    }
+
+    /// Session `me` uses one of the hub's tools.
+    fn tool(&mut self, me: usize, call: &Call) -> Answer<String> {
+        let arg = |k: &str| call.input[k].as_str().unwrap_or("").trim();
+        let Session { name, role, .. } = self.sessions[me].record.session.clone();
+        match (role, call.tool.as_str()) {
+            (Role::Orchestrator, "start_session") => {
+                let role = match arg("role") {
+                    "delivery" => Role::Delivery,
+                    "exploration" => Role::Exploration,
+                    _ => return Err("The role is delivery or exploration.".into()),
+                };
+                self.start_child(me, role, &call.input)
+            }
+            (Role::Orchestrator, "plan") => self.set_plan(me, &call.input),
+            (Role::Orchestrator, "list_sessions") => Ok(self.list_children(me)),
+            (Role::Orchestrator, "read_session") => {
+                let at = self.child(me, arg("name"))?;
+                Ok(self.sessions[at].last_part())
+            }
+            (Role::Orchestrator, "message_session") => {
+                let at = self.child(me, arg("name"))?;
+                if arg("text").is_empty() {
+                    return Err("There is nothing to send.".into());
+                }
+                let text = format!(
+                    "{MARK} Message from the orchestrator {name}:\n\n{}",
+                    arg("text")
+                );
+                self.send(at, Kind::Report, &text)?;
+                Ok("Sent.".into())
+            }
+            (Role::Delivery | Role::Exploration, "report") => {
+                self.report(me, arg("kind"), arg("summary"), arg("details"))
+            }
+            _ => Err(format!("You have no tool named {}.", call.tool)),
+        }
+    }
+
+    fn start_child(&mut self, me: usize, role: Role, input: &Value) -> Answer<String> {
+        let arg = |k: &str| input[k].as_str().unwrap_or("").trim();
+        let (name, brief, folder) = (arg("name"), arg("brief"), arg("folder"));
+        let fits = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+        if !name.starts_with(char::is_alphanumeric)
+            || name.chars().count() > 40
+            || !name.chars().all(fits)
+        {
+            return Err("Give a name of at most 40 letters, digits and hyphens that starts with a letter or digit.".into());
+        }
+        if brief.is_empty() {
+            return Err("Give a brief. The session knows nothing else.".into());
+        }
+        if self.child(me, name).is_ok() {
+            return Err(format!(
+                "You already have a session named {name}. Write to it with message_session."
+            ));
+        }
+        let mine = self.sessions[me].record.session.clone();
+        let item = Some(arg("item")).filter(|i| !i.is_empty());
+        if let Some(plan) = &mine.plan {
+            if plan.gate.is_some() && role == Role::Delivery {
+                return Err(
+                    "The plan waits for the person's go. No delivery can start before that.".into(),
+                );
+            }
+            let found = item.map(|i| (i, plan.item(i)));
+            if let Some((key, None)) = found {
+                return Err(format!(
+                    "There is no {key} in the plan. Write it as repo#id."
+                ));
+            }
+            if let Some((key, Some(i))) = found
+                && matches!(i.start, Start::Hold | Start::Skip)
+            {
+                return Err(format!(
+                    "The plan says that {key} doesn't start. Change the plan first."
+                ));
+            }
+        } else if item.is_some() {
+            return Err("You have no plan. Set one with the plan tool, or leave item out.".into());
+        }
+        let folder = match folder {
+            "" => mine.folder.clone(),
+            f if PathBuf::from(f).is_absolute() => f.into(),
+            _ => return Err("Give the folder's full path.".into()),
+        };
+        let mut allowed = std::iter::once(&mine.folder).chain(&mine.repos);
+        if !allowed.any(|a| is_inside(&folder, a)) {
+            return Err(format!(
+                "The person hasn't given you the folder {}. Ask them to add it.",
+                folder.display()
+            ));
+        }
+        let mut setup = mine.for_sessions.unwrap_or(mine.setup);
+        if !arg("model").is_empty() {
+            setup.model = arg("model").into();
+        }
+        if !arg("permission_mode").is_empty() {
+            let mode: Mode = serde_json::from_value(input["permission_mode"].clone())
+                .map_err(|_| "The permission mode is plan, manual, acceptEdits or auto.")?;
+            if mode > setup.mode {
+                let most = setup.mode.word();
+                return Err(format!(
+                    "The person allows your sessions at most the mode {most}."
+                ));
+            }
+            setup.mode = mode;
+        }
+        let id = self.create(NewSession {
+            name: name.into(),
+            role,
+            parent: Some(mine.id),
+            folder,
+            setup,
+            for_sessions: None,
+            brief: brief.into(),
+        })?;
+        let at = self.find(&id)?;
+        self.sessions[at].record.session.item = item.map(Into::into);
+        let text = self.brief_for(at);
+        self.send(at, Kind::Report, &text)?;
+        self.fill_slots();
+        if self.sessions[at].can_start() {
+            return Ok(format!(
+                "{name} waits for its turn, since {} sessions run already. It starts by itself. Its reports will \
+                 arrive as messages, so end your turn instead of waiting.",
+                self.config.sessions
+            ));
+        }
+        Ok(format!(
+            "Started {name}. Its reports will arrive as messages, so end your turn instead of waiting."
+        ))
+    }
+
+    fn list_children(&self, me: usize) -> String {
+        let id = &self.sessions[me].record.session.id;
+        let mine = self.sessions.iter().map(|r| &r.record);
+        let mine = mine.filter(|r| r.session.parent.as_ref() == Some(id));
+        let list: Vec<Value> = mine
+            .map(|r| {
+                let last = r
+                    .reports
+                    .last()
+                    .map(|l| format!("{}: {}", l.kind, l.summary));
+                json!({"name":r.session.name,"role":r.session.role,"state":r.session.state,
+                    "folder":r.session.folder,"item":r.session.item,"last_report":last})
+            })
+            .collect();
+        // The plan too, since the orchestrator may have forgotten it in a long conversation.
+        let all = json!({"sessions":list,"plan":self.sessions[me].record.session.plan});
+        serde_json::to_string_pretty(&all).unwrap_or_default()
+    }
+
+    fn report(&mut self, me: usize, kind: &str, summary: &str, details: &str) -> Answer<String> {
+        if !KINDS.contains(&kind) {
+            return Err(format!("The kind is one of {}.", KINDS.join(", ")));
+        }
+        if summary.is_empty() {
+            return Err("Give a summary of one sentence.".into());
+        }
+        // It becomes part of a heading.
+        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let record = &mut self.sessions[me].record;
+        record.session.reported = Some(Reported {
+            kind: kind.into(),
+            summary: summary.clone(),
+        });
+        record.reports.push(Report {
+            kind: kind.into(),
+            summary,
+            details: details.into(),
+            at: now() / 1_000_000,
+            delivered: false,
+        });
+        // Kept before it is sent, so that it isn't lost if that fails.
+        self.changed(me);
+        self.note(me, &format!("reported {kind}"));
+        let parent = self.sessions[me].record.session.parent.clone();
+        let parent = self.find(&parent.unwrap_or_default())?;
+        self.pass_on_reports(parent);
+        let arrived = self.sessions[me].record.reports.iter().all(|r| r.delivered);
+        Ok(if arrived {
+            "The orchestrator has it.".into()
+        } else {
+            "It is kept, and the orchestrator gets it as soon as it can be reached.".into()
+        })
+    }
+
+    /// Give an orchestrator the reports that it hasn't been sent.
+    fn pass_on_reports(&mut self, to: usize) {
+        let id = self.sessions[to].record.session.id.clone();
+        for at in 0..self.sessions.len() {
+            if self.sessions[at].record.session.parent.as_ref() != Some(&id) {
+                continue;
+            }
+            for i in 0..self.sessions[at].record.reports.len() {
+                let record = &self.sessions[at].record;
+                let (name, r) = (&record.session.name, &record.reports[i]);
+                if r.delivered {
+                    continue;
+                }
+                let text = format!(
+                    "{MARK} Automated report from session {name}: {}: {}\n\n{}",
+                    r.kind, r.summary, r.details
+                );
+                if let Err(e) = self.send(to, Kind::Report, text.trim_end()) {
+                    return self.note(to, &format!("did not get a report: {e}"));
+                }
+                self.sessions[at].record.reports[i].delivered = true;
+                self.save(at);
+            }
+        }
+    }
+
+    fn turn_ended(&mut self, at: usize, v: &Value) {
+        let how = v["terminal_reason"].as_str().or(v["subtype"].as_str());
+        self.note(at, &format!("turn ended, {}", how.unwrap_or("unknown")));
+        let aborted = how.is_some_and(|h| h.starts_with("aborted"));
+        // Messages that came during the turn and get one of their own.
+        let queued = v["queued_turn_count"].as_u64().unwrap_or(0) as usize;
+        if !self.quitting {
+            let waiting = self.sessions[at].waiting.len();
+            let record = &mut self.sessions[at].record;
+            // Those that wait for the next process haven't been seen by this one.
+            let left = queued + waiting;
+            let answered = record.unanswered.len().saturating_sub(left);
+            record.unanswered.drain(..answered);
+            record.in_turn = left > 0;
+            if v["is_error"] != true {
+                record.resumed = 0;
+            }
+            self.save(at);
+        }
+        let r = &self.sessions[at];
+        // A refused request has said so in the conversation already.
+        let told = r.items.last().is_some_and(|i| i.kind == Kind::Error);
+        if v["is_error"] == true && !aborted && !told {
+            let why = v["errors"][0].as_str().or(v["result"].as_str());
+            let why = why.or(how).unwrap_or("Claude Code didn't say why.");
+            self.add(at, vec![Item::new(Kind::Error, "The turn failed", why)]);
+        }
+        if self.sessions[at].record.session.needs.is_empty() {
+            self.set_state(at, State::Idle);
+        }
+        if v["is_error"] == true && !aborted {
+            self.tell_parent(at, "had an error and has stopped working");
+        }
+    }
+
+    /// An orchestrator waits for reports, and a session that failed sends none.
+    fn tell_parent(&mut self, at: usize, what: &str) {
+        let s = &self.sessions[at].record.session;
+        let Some(parent) = s.parent.as_ref().and_then(|p| self.find(p).ok()) else {
+            return;
+        };
+        let text = format!(
+            "{MARK} Session {} {what}. It won't go on by itself. Write to it with message_session to have it go on, \
+             or tell the person if it keeps failing.",
+            s.name
+        );
+        if let Err(e) = self.send(parent, Kind::Report, &text) {
+            self.note(parent, &format!("did not hear of a failure: {e}"));
+        }
+    }
+}
+
+impl Run {
+    fn new(record: Record, items: Vec<Item>) -> Self {
+        Run {
+            record,
+            token: Uuid::new_v4().to_string(),
+            items,
+            commands: vec![],
+            live: String::new(),
+            process: None,
+            quiet_since: Instant::now(),
+            background: 0,
+            timer: false,
+            unsettled: vec![],
+            number: 0,
+            waiting: vec![],
+            cut_off: false,
+            urgent: false,
+            git: false,
+            plain: false,
+            outdated: false,
+            to_terminal: false,
+            gate_from: 0,
+        }
+    }
+
+    fn whole(&self) -> Update {
+        Update::Whole {
+            session: self.record.session.clone(),
+            items: self.items.clone(),
+            live: self.live.clone(),
+        }
+    }
+
+    fn told_commands(&self) -> Update {
+        Update::Commands {
+            id: self.record.session.id.clone(),
+            all: self.commands.clone(),
+        }
+    }
+
+    /// Started by an orchestrator, or at least not one itself.
+    fn is_child(&self) -> bool {
+        self.record.session.role != Role::Orchestrator
+    }
+
+    fn can_start(&self) -> bool {
+        self.record.session.state == State::Queued && self.process.is_none() && !self.git
+    }
+
+    fn takes_slot(&self) -> bool {
+        let starting = self.git && self.record.session.state == State::Queued;
+        self.is_child() && (self.process.is_some() || starting)
+    }
+
+    /// Said so itself, and nothing is under way.
+    fn is_done(&self) -> bool {
+        let last = self.record.reports.last();
+        let quiet = self.process.is_none() && !self.git;
+        quiet
+            && self.record.session.state == State::Stopped
+            && last.is_some_and(|r| r.kind == "DONE")
+    }
+
+    /// Since when nothing would be lost if its process ended. `None` when something would, or there is none.
+    fn idle_since(&self) -> Option<Instant> {
+        let running = self.process.as_ref().is_some_and(|p| !p.is_stopping());
+        let idle = self.record.session.state == State::Idle && self.background == 0 && !self.timer;
+        (running && idle).then_some(self.quiet_since)
+    }
+
+    /// The end of the conversation, for its orchestrator.
+    fn last_part(&self) -> String {
+        const ITEMS: usize = 20;
+        const LETTERS: usize = 1500;
+        let mut s = format!("It is {:?}.\n", self.record.session.state).to_lowercase();
+        for i in &self.items[self.items.len().saturating_sub(ITEMS)..] {
+            let cut = i.text.char_indices().nth(LETTERS);
+            let text = cut.map_or(i.text.as_str(), |(at, _)| &i.text[..at]);
+            let more = if cut.is_some() { " …" } else { "" };
+            s += &format!("\n{:?} {}\n{text}{more}\n", i.kind, i.title);
+        }
+        s
+    }
+
+    fn write(&self, line: &Value) {
+        if let Some(p) = &self.process {
+            p.write(line);
+        }
+    }
+
+    fn say(&self, text: &str) {
+        self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
+    }
+}
+
+fn has_the_person(items: &[Item]) -> bool {
+    items.iter().any(|i| i.kind == Kind::User)
+}
+
+/// Microseconds since 1970.
+fn now() -> u64 {
+    let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+    since_1970.map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Whether a folder is `outer` or somewhere in it, however the two are written.
+fn is_inside(folder: &Path, outer: &Path) -> bool {
+    match (folder.canonicalize(), outer.canonicalize()) {
+        (Ok(f), Ok(o)) => f.starts_with(o),
+        _ => false,
+    }
+}
+
+fn check_setups(own: &Setup, for_sessions: Option<&Setup>) -> Answer<()> {
+    // The model goes on a command line.
+    let fits = |c: char| c.is_ascii_alphanumeric() || "-_.:@/[]".contains(c);
+    let good = |m: &str| (1..100).contains(&m.len()) && !m.starts_with('-') && m.chars().all(fits);
+    let mut models = [Some(own), for_sessions]
+        .into_iter()
+        .flatten()
+        .map(|s| &s.model);
+    match models.find(|m| !good(m)) {
+        Some(m) => Err(format!("{m:?} is not the name of a model.")),
+        None => Ok(()),
+    }
+}
