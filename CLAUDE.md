@@ -32,4 +32,4 @@ For a change to the window, also run it with realistic sample conversations, loo
 
 Work is planned as GitHub issues and milestones. One issue is one pull request, which closes it with `Closes #n`. Follow-ups become issues, not TODO comments.
 
-Claude may squash-merge its own pull requests here once CI is green and no question to the owner is open.
+Claude may squash-merge its own pull requests here once CI is green and no question to the owner is open. On the owner's PC, work in a git worktree, never in the clone itself.

@@ -4,6 +4,7 @@ Newest first. Add a line when something is settled that a later reader would oth
 
 | Date | Decision | Why |
 | --- | --- | --- |
+| 2026-12-30 | An orchestrator can span several repositories. It starts with a main one, and more can be added later. | Work crosses repositories at times, and this is harder to add afterwards. |
 | 2026-12-30 | Orchestrators and their sessions in a list on the left with "Needs you" on top, the conversation in the middle, and the plan in a panel to its right that can be hidden. [Mockup](https://claude.ai/artifact/6mYwgg339o6xW99xjz4Lsx#play-Beside). | The plan stays visible while talking to the orchestrator. The conversation gets narrower. The other choices were the plan as its own view, and all plans first. |
 | 2026-12-30 | The app has its own repository. | Another language than session-board and almost no shared code. session-board stays usable until the switch. |
 | 2026-12-30 | A Rust hub with a Slint window. | Small footprint is a requirement. At rest on Linux, Slint used 19 MB, against 144 MB for GPUI, 335 MB for Tauri and 361 MB for Dioxus. It held up in the trial on Windows. |
