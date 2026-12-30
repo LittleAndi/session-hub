@@ -133,6 +133,13 @@ fn reply(q: &Value, role: Role, token: &str, desk: &impl Desk) -> Value {
 fn tools_for(role: Role) -> Value {
     let text = |about: &str| json!({"type":"string","description":about});
     let name = || text("The session's name");
+    let quote = || {
+        text(
+            "Only to pass on what the person wrote to you: the part that concerns this session, copied exactly from \
+             one of their messages or answers. The app adds the whole message as the person's own words. The person's \
+             approval only gets through this way.",
+        )
+    };
     if role != Role::Orchestrator {
         return json!([tool(
             "report",
@@ -147,11 +154,12 @@ fn tools_for(role: Role) -> Value {
         tool(
             "start_session",
             "Start a session that works by itself and reports back to you. It knows nothing but its brief.",
-            &["folder", "item", "model", "permission_mode"],
+            &["folder", "item", "model", "permission_mode", "quote"],
             json!({"name":text("A short name of letters, digits and hyphens, such as 1412-gift-cards"),
                 "role":{"type":"string","enum":["delivery","exploration"],
                     "description":"A delivery builds something. An exploration finds something out and changes nothing."},
                 "brief":text("Everything it needs to know"),
+                "quote":quote(),
                 "item":text("The item in your plan that it works on, as repo#id"),
                 "folder":text("The full path of the repository to work in, when it isn't your own folder"),
                 "model":text("Only when the person has asked for another than usual: opus, sonnet, haiku or a full name"),
@@ -173,8 +181,8 @@ fn tools_for(role: Role) -> Value {
         tool(
             "message_session",
             "Send a message to one of your sessions. It wakes the session if it was idle or stopped.",
-            &[],
-            json!({"name":name(),"text":text("The message")})
+            &["text", "quote"],
+            json!({"name":name(),"text":text("Your own words. Can be left out with a quote"),"quote":quote()})
         ),
         tool(
             "plan",
@@ -297,5 +305,6 @@ mod tests {
         assert_eq!(start["required"], json!(["brief", "name", "role"]));
         assert!(start["properties"]["folder"].is_object());
         assert!(start["properties"]["model"].is_object());
+        assert_eq!(all[3]["inputSchema"]["required"], json!(["name"]));
     }
 }

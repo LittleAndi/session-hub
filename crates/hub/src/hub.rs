@@ -14,6 +14,7 @@ use hub_core::account::{Account, api_key};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::commands::{Command, commands_of};
 use hub_core::conversation::{Item, Kind, items_of, read_transcript};
+use hub_core::passed;
 use hub_core::plan::{Plan, Start};
 use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State, Update};
 pub use hub_core::wire::NewSession;
@@ -491,6 +492,10 @@ impl Inner {
             Request::Send { session, text } => {
                 let at = self.find(&session)?;
                 self.send(at, Kind::User, &text)?;
+                if self.sessions[at].is_child() {
+                    self.sessions[at].record.direct.push(text);
+                    self.save(at);
+                }
                 self.pass_on_reports(at);
             }
             Request::Answer {
@@ -674,8 +679,8 @@ impl Inner {
             .and_then(|p| self.find(p).ok());
         let from = parent.map_or("", |p| &self.sessions[p].record.session.name);
         format!(
-            "{MARK} Brief from the orchestrator {from}:\n\n{}",
-            record.brief
+            "{}{MARK} Brief from the orchestrator {from}:\n\n{}",
+            record.passed, record.brief
         )
     }
 
@@ -748,6 +753,9 @@ impl Inner {
             },
             worktree: None,
             brief: new.brief,
+            passed: String::new(),
+            owes: false,
+            direct: vec![],
             reports: vec![],
             in_turn: false,
             unanswered: vec![],
@@ -1291,7 +1299,10 @@ impl Inner {
                         _ => {}
                     }
                 }
-                self.add(at, items_of(v));
+                let mut items = items_of(v);
+                // The hub adds the person's messages itself. This is a skill's text and the like.
+                items.retain(|i| i.kind != Kind::User);
+                self.add(at, items);
             }
             "control_request" => self.request(at, v),
             "control_cancel_request" => {
@@ -1429,14 +1440,26 @@ impl Inner {
             }
             (Role::Orchestrator, "message_session") => {
                 let at = self.child(me, arg("name"))?;
-                if arg("text").is_empty() {
+                let (own, quote) = (passed::unmarked(arg("text")), arg("quote"));
+                let mut text = String::new();
+                if !quote.is_empty() {
+                    text = self.quoted(me, quote)?;
+                } else if own.is_empty() {
                     return Err("There is nothing to send.".into());
                 }
-                let text = format!(
-                    "{MARK} Message from the orchestrator {name}:\n\n{}",
-                    arg("text")
-                );
-                self.send(at, Kind::Report, &text)?;
+                if !own.is_empty() {
+                    text += &format!("{MARK} Message from the orchestrator {name}:\n\n{own}");
+                }
+                self.send(at, Kind::Report, text.trim_end())?;
+                self.sessions[at].record.owes = true;
+                self.save(at);
+                self.fill_slots();
+                if self.sessions[at].can_start() {
+                    return Ok(format!(
+                        "It waits for its turn, since {} sessions run already. The session gets it by itself.",
+                        self.config.sessions
+                    ));
+                }
                 Ok("Sent.".into())
             }
             (Role::Delivery | Role::Exploration, "report") => {
@@ -1444,6 +1467,28 @@ impl Inner {
             }
             _ => Err(format!("You have no tool named {}.", call.tool)),
         }
+    }
+
+    /// What the person wrote to orchestrator `me`, as it is passed on. A quote that isn't theirs is refused.
+    fn quoted(&self, me: usize, quote: &str) -> Answer<String> {
+        let r = &self.sessions[me];
+        let theirs = r.items.iter().rev().filter(|i| i.kind == Kind::User);
+        let mut found = theirs.enumerate();
+        let Some((later, item)) = found.find(|(_, i)| passed::has(&i.text, quote)) else {
+            return Err(
+                "The person hasn't written that to you. Copy the quote exactly from one of their messages, or leave \
+                 it out and use your own words."
+                    .into(),
+            );
+        };
+        let part = if passed::has(quote, &item.text) {
+            String::new()
+        } else {
+            let part = passed::unmarked(quote);
+            format!("{MARK} The part of it that the orchestrator means for you:\n\n{part}\n\n")
+        };
+        let name = &r.record.session.name;
+        Ok(passed::wrap(&item.text, name, later, &part))
     }
 
     fn start_child(&mut self, me: usize, role: Role, input: &Value) -> Answer<String> {
@@ -1488,6 +1533,10 @@ impl Inner {
         } else if item.is_some() {
             return Err("You have no plan. Set one with the plan tool, or leave item out.".into());
         }
+        let passed = match arg("quote") {
+            "" => String::new(),
+            quote => self.quoted(me, quote)?,
+        };
         let folder = match folder {
             "" => mine.folder.clone(),
             f if PathBuf::from(f).is_absolute() => f.into(),
@@ -1522,10 +1571,12 @@ impl Inner {
             folder,
             setup,
             for_sessions: None,
-            brief: brief.into(),
+            brief: passed::unmarked(brief),
         })?;
         let at = self.find(&id)?;
-        self.sessions[at].record.session.item = item.map(Into::into);
+        let record = &mut self.sessions[at].record;
+        record.session.item = item.map(Into::into);
+        (record.passed, record.owes) = (passed, true);
         let text = self.brief_for(at);
         self.send(at, Kind::Report, &text)?;
         self.fill_slots();
@@ -1547,12 +1598,15 @@ impl Inner {
         let mine = mine.filter(|r| r.session.parent.as_ref() == Some(id));
         let list: Vec<Value> = mine
             .map(|r| {
-                let last = r
-                    .reports
-                    .last()
-                    .map(|l| format!("{}: {}", l.kind, l.summary));
+                let now = now() / 1_000_000;
+                let last = r.reports.last().map(|l| {
+                    json!({"report":format!("{}: {}", l.kind, l.summary),
+                        "minutes_ago":now.saturating_sub(l.at) / 60})
+                });
+                let asks: Vec<_> = r.session.needs.iter().map(|n| &n.tool).collect();
                 json!({"name":r.session.name,"role":r.session.role,"state":r.session.state,
-                    "folder":r.session.folder,"item":r.session.item,"last_report":last})
+                    "folder":r.session.folder,"item":r.session.item,"brief":cut(&r.brief, 200),"last_report":last,
+                    "waits_for_the_person":asks,"the_person_wrote_to_it":r.direct})
             })
             .collect();
         // The plan too, since the orchestrator may have forgotten it in a long conversation.
@@ -1569,7 +1623,10 @@ impl Inner {
         }
         // It becomes part of a heading.
         let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let summary = passed::unmarked(&summary);
         let record = &mut self.sessions[me].record;
+        // Having started isn't what came of it.
+        record.owes &= kind == "STARTED";
         record.session.reported = Some(Reported {
             kind: kind.into(),
             summary: summary.clone(),
@@ -1577,7 +1634,7 @@ impl Inner {
         record.reports.push(Report {
             kind: kind.into(),
             summary,
-            details: details.into(),
+            details: passed::unmarked(details),
             at: now() / 1_000_000,
             delivered: false,
         });
@@ -1608,13 +1665,21 @@ impl Inner {
                 if r.delivered {
                     continue;
                 }
-                let text = format!(
+                let mut text = format!(
                     "{MARK} Automated report from session {name}: {}: {}\n\n{}",
                     r.kind, r.summary, r.details
                 );
+                if !record.direct.is_empty() {
+                    text = format!(
+                        "{}\n\nSince you last heard from it, the person has written this to it directly:\n\n{}",
+                        text.trim_end(),
+                        record.direct.join("\n\n")
+                    );
+                }
                 if let Err(e) = self.send(to, Kind::Report, text.trim_end()) {
                     return self.note(to, &format!("did not get a report: {e}"));
                 }
+                self.sessions[at].record.direct.clear();
                 self.sessions[at].record.reports[i].delivered = true;
                 self.save(at);
             }
@@ -1653,22 +1718,50 @@ impl Inner {
         }
         if v["is_error"] == true && !aborted {
             self.tell_parent(at, "had an error and has stopped working");
+        } else if !aborted && !self.quitting {
+            self.tell_if_silent(at);
         }
+    }
+
+    /// A session that stops without saying what came of its work would leave its orchestrator waiting.
+    fn tell_if_silent(&mut self, at: usize) {
+        let r = &mut self.sessions[at];
+        let waits = r.background > 0 || r.timer || !r.record.session.needs.is_empty();
+        if !r.is_child() || !r.record.owes || r.record.in_turn || waits {
+            return;
+        }
+        r.record.owes = false;
+        let said = r.items.iter().rev().find(|i| i.kind == Kind::Assistant);
+        let said = said.map_or("", |i| i.text.as_str());
+        let text = format!(
+            "{MARK} Session {} has ended its turn without a report, and does nothing until someone writes to it. The \
+             last it said:\n\n{}",
+            r.record.session.name,
+            passed::unmarked(&cut(said, 1500))
+        );
+        self.save(at);
+        self.wake_parent(at, &text);
     }
 
     /// An orchestrator waits for reports, and a session that failed sends none.
     fn tell_parent(&mut self, at: usize, what: &str) {
         let s = &self.sessions[at].record.session;
-        let Some(parent) = s.parent.as_ref().and_then(|p| self.find(p).ok()) else {
-            return;
-        };
         let text = format!(
             "{MARK} Session {} {what}. It won't go on by itself. Write to it with message_session to have it go on, \
              or tell the person if it keeps failing.",
             s.name
         );
-        if let Err(e) = self.send(parent, Kind::Report, &text) {
-            self.note(parent, &format!("did not hear of a failure: {e}"));
+        self.sessions[at].record.owes = false;
+        self.wake_parent(at, &text);
+    }
+
+    fn wake_parent(&mut self, at: usize, text: &str) {
+        let parent = self.sessions[at].record.session.parent.as_ref();
+        let Some(parent) = parent.and_then(|p| self.find(p).ok()) else {
+            return;
+        };
+        if let Err(e) = self.send(parent, Kind::Report, text) {
+            self.note(parent, &format!("did not hear that a session stopped: {e}"));
         }
     }
 }
@@ -1749,10 +1842,8 @@ impl Run {
         const LETTERS: usize = 1500;
         let mut s = format!("It is {:?}.\n", self.record.session.state).to_lowercase();
         for i in &self.items[self.items.len().saturating_sub(ITEMS)..] {
-            let cut = i.text.char_indices().nth(LETTERS);
-            let text = cut.map_or(i.text.as_str(), |(at, _)| &i.text[..at]);
-            let more = if cut.is_some() { " …" } else { "" };
-            s += &format!("\n{:?} {}\n{text}{more}\n", i.kind, i.title);
+            let text = cut(&i.text, LETTERS);
+            s += &format!("\n{:?} {}\n{text}\n", i.kind, i.title);
         }
         s
     }
@@ -1766,6 +1857,12 @@ impl Run {
     fn say(&self, text: &str) {
         self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
     }
+}
+
+/// The first `letters` of a text.
+fn cut(text: &str, letters: usize) -> String {
+    let end = text.char_indices().nth(letters);
+    end.map_or(text.into(), |(at, _)| format!("{} …", &text[..at]))
 }
 
 fn has_the_person(items: &[Item]) -> bool {

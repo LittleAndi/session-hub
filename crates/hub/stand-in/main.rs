@@ -279,7 +279,12 @@ impl Claude {
     fn use_the_hub(&mut self, text: &str) -> Result<(), Cut> {
         let mut words = text.splitn(3, ' ').skip(1);
         let (tool, input) = (words.next().unwrap_or(""), words.next().unwrap_or("{}"));
-        let input: Value = serde_json::from_str(input).expect("the arguments are JSON");
+        // The hub may have added something after it.
+        let mut input = serde_json::Deserializer::from_str(input).into_iter::<Value>();
+        let input = input
+            .next()
+            .and_then(Result::ok)
+            .expect("the arguments are JSON");
         let id = self.call(&format!("mcp__hub__{tool}"), input.clone());
         let (text, failed) = self.post(tool, &input);
         self.returned(&id, &text, failed);
