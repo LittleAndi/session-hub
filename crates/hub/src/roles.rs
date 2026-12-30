@@ -84,6 +84,8 @@ mod tests {
                 for_sessions: None,
                 actual: None,
                 state: State::Idle,
+                reported: None,
+                put_away: false,
                 needs: vec![],
             };
             let text = instructions(&session, false);

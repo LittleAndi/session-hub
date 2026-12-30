@@ -2,8 +2,9 @@ import { TextEdit, Button } from "std-widgets.slint";
 import { Look } from "look.slint";
 import { Conversation, RowView, RowKind, Tone, Cell, TableRow, Line } from "conversation.slint";
 import { NeedCard, NeedView, Question, Choice } from "needs.slint";
+import { NewOrchestrator, Settings, Setup } from "setup.slint";
 import { SessionList, SessionRow, Light } from "list.slint";
-export { Look, RowView, RowKind, Tone, Cell, TableRow, Line, SessionRow, Light, NeedView, Question, Choice }
+export { Look, RowView, RowKind, Tone, Cell, TableRow, Line, SessionRow, Light, NeedView, Question, Choice, Setup }
 
 // The layout is in docs/decisions.md. The plan's place to the right of the conversation is still empty.
 export component App inherits Window {
@@ -17,12 +18,40 @@ export component App inherits Window {
     callback choose(id: string);
     callback fold(id: string);
 
+    // Starting an orchestrator. What is filled in stays when the person looks at something else meanwhile.
+    in-out property <bool> making;
+    in-out property <string> new-folder;
+    in-out property <string> new-name;
+    in-out property <string> new-task;
+    in-out property <Setup> new-own;
+    in-out property <Setup> new-for-sessions;
+    in property <[string]> recent-folders;
+    in property <bool> can-browse;
+    in property <bool> starting;
+    in property <string> new-problem;
+    callback begin-new();
+    callback start-new();
+    callback browse(adding: bool);
+
     // The session that is shown.
     in property <string> name;
     in property <string> about;
     in property <bool> busy;
     in property <bool> in-terminal;
     callback interrupt();
+    // What it runs with, in a few words.
+    in property <string> runs-with;
+    in-out property <bool> settings-open;
+    in property <bool> orchestrator;
+    in property <bool> put-away;
+    in property <Setup> own;
+    in property <Setup> for-sessions;
+    in property <[string]> repos;
+    in-out property <string> new-repo;
+    callback configure(own: Setup, for-sessions: Setup);
+    callback add-repo();
+    callback remove-repo(int);
+    callback set-put-away(bool);
 
     in property <[RowView]> rows;
     callback toggle(int);
@@ -48,7 +77,7 @@ export component App inherits Window {
     title: "Session hub";
     preferred-width: 1280px;
     preferred-height: 820px;
-    min-width: 640px;
+    min-width: 900px;
     min-height: 400px;
     background: Look.bg;
 
@@ -68,12 +97,13 @@ export component App inherits Window {
                 width: 270px;
                 sessions: root.sessions;
                 selected: root.selected;
-                choose(id) => { root.choose(id); input.focus(); }
+                choose(id) => { root.making = false; root.choose(id); input.focus(); }
+                new => { root.begin-new(); }
                 fold(id) => { root.fold(id); }
             }
             Rectangle {
                 horizontal-stretch: 1;
-                if root.sessions.length == 0: VerticalLayout {
+                if root.sessions.length == 0 && !root.making: VerticalLayout {
                     alignment: center;
                     spacing: 6px;
                     Text {
@@ -89,8 +119,23 @@ export component App inherits Window {
                         horizontal-alignment: center;
                     }
                 }
+                if root.making: NewOrchestrator {
+                    folder <=> root.new-folder;
+                    name <=> root.new-name;
+                    task <=> root.new-task;
+                    own <=> root.new-own;
+                    for-sessions <=> root.new-for-sessions;
+                    recent: root.recent-folders;
+                    can-browse: root.can-browse;
+                    can-cancel: root.sessions.length > 0;
+                    starting: root.starting;
+                    problem: root.new-problem;
+                    browse => { root.browse(false); }
+                    begin => { root.start-new(); }
+                    cancel => { root.making = false; }
+                }
                 VerticalLayout {
-                    visible: root.sessions.length > 0;
+                    visible: root.sessions.length > 0 && !root.making;
                     Rectangle {
                         height: 52px;
                         HorizontalLayout {
@@ -103,12 +148,33 @@ export component App inherits Window {
                                 Text { text: root.name; color: Look.text; font-size: 15px; font-weight: 700; overflow: elide; }
                                 Text { text: root.about; color: Look.dim; font-size: 12px; overflow: elide; }
                             }
+                            VerticalLayout {
+                                alignment: center;
+                                Button {
+                                    text: root.runs-with + (root.settings-open ? "  ▴" : "  ▾");
+                                    clicked => { root.settings-open = !root.settings-open; }
+                                }
+                            }
                             if root.busy: VerticalLayout {
                                 alignment: center;
                                 Button { text: "Interrupt"; clicked => { root.interrupt(); } }
                             }
                         }
                         Rectangle { y: parent.height - 1px; height: 1px; background: Look.line; }
+                    }
+                    if root.settings-open: Settings {
+                        orchestrator: root.orchestrator;
+                        put-away: root.put-away;
+                        own: root.own;
+                        for-sessions: root.for-sessions;
+                        repos: root.repos;
+                        new-repo <=> root.new-repo;
+                        can-browse: root.can-browse;
+                        configure(own, sessions) => { root.configure(own, sessions); }
+                        browse => { root.browse(true); }
+                        add-repo => { root.add-repo(); }
+                        remove-repo(i) => { root.remove-repo(i); }
+                        set-put-away(away) => { root.set-put-away(away); }
                     }
                     conversation := Conversation {
                         vertical-stretch: 1;

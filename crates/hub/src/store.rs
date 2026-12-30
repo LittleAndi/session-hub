@@ -186,6 +186,8 @@ mod tests {
                 for_sessions: None,
                 actual: None,
                 state: State::Working,
+                reported: None,
+                put_away: false,
                 needs: vec![],
             },
             worktree: None,

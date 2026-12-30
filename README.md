@@ -2,7 +2,7 @@
 
 Desktop app for running several Claude Code orchestrators in parallel, each with its own delivery and exploration sessions. Built in Rust and Slint.
 
-**Status:** just started. The window shows and writes to the hub's sessions, but orchestrators can't be started from it yet. A trial has shown that the approach works on Windows with a Claude subscription, and the first version for real work is planned as [milestones](https://github.com/lars-nystrom-mio/session-hub/milestones) and [issues](https://github.com/lars-nystrom-mio/session-hub/issues). Until then, [session-board](https://github.com/lars-nystrom-mio/session-board) is what to use.
+**Status:** just started. Orchestrators can be started, followed and answered in the window, but it has only been run on Linux. A trial has shown that the approach works on Windows with a Claude subscription, and the first version for real work is planned as [milestones](https://github.com/lars-nystrom-mio/session-hub/milestones) and [issues](https://github.com/lars-nystrom-mio/session-hub/issues). Until then, [session-board](https://github.com/lars-nystrom-mio/session-board) is what to use.
 
 ## Build and run on Windows
 

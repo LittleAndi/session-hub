@@ -11,7 +11,7 @@ use crate::tools::{Call, Desk, Tools, settings};
 use crate::worktree::{Worktree, make, name_for, remove_if_merged};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
-use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
+use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State, Update};
 pub use hub_core::wire::NewSession;
 use hub_core::wire::{Answer as Chosen, Outcome, Request};
 use serde_json::{Value, json};
@@ -468,6 +468,10 @@ impl Inner {
                 let at = self.find(&session)?;
                 self.set_repos(at, repos)?;
             }
+            Request::PutAway { session, away } => {
+                let at = self.find(&session)?;
+                self.put_away(at, away)?;
+            }
             Request::Interrupt { session } => {
                 let at = self.find(&session)?;
                 self.interrupt(at);
@@ -673,6 +677,8 @@ impl Inner {
                 for_sessions: new.for_sessions,
                 actual: None,
                 state: State::Stopped,
+                reported: None,
+                put_away: false,
                 needs: vec![],
             },
             worktree: None,
@@ -714,6 +720,7 @@ impl Inner {
             };
         let record = &mut self.sessions[at].record;
         record.in_turn = true;
+        record.session.put_away = false;
         record.unanswered.push(text.into());
         self.sessions[at].waiting.push(text.into());
         self.save(at);
@@ -739,6 +746,23 @@ impl Inner {
         // Claude Code only takes them when it starts.
         r.outdated = r.process.is_some();
         self.changed(at);
+        Ok(())
+    }
+
+    fn put_away(&mut self, at: usize, away: bool) -> Answer<()> {
+        if self.sessions[at].is_child() {
+            return Err("Only an orchestrator can be put away.".into());
+        }
+        self.sessions[at].record.session.put_away = away;
+        self.changed(at);
+        if away {
+            let id = Some(self.sessions[at].record.session.id.clone());
+            for one in 0..self.sessions.len() {
+                if one == at || self.sessions[one].record.session.parent == id {
+                    self.stop(one);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1207,16 +1231,22 @@ impl Inner {
             return Err("Give a summary of one sentence.".into());
         }
         let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
-        self.sessions[me].record.reports.push(Report {
+        // It becomes part of a heading.
+        let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let record = &mut self.sessions[me].record;
+        record.session.reported = Some(Reported {
             kind: kind.into(),
-            // It becomes part of a heading.
-            summary: summary.split_whitespace().collect::<Vec<_>>().join(" "),
+            summary: summary.clone(),
+        });
+        record.reports.push(Report {
+            kind: kind.into(),
+            summary,
             details: details.into(),
             at: since_1970.map_or(0, |d| d.as_secs()),
             delivered: false,
         });
         // Kept before it is sent, so that it isn't lost if that fails.
-        self.save(me);
+        self.changed(me);
         self.note(me, &format!("reported {kind}"));
         let parent = self.sessions[me].record.session.parent.clone();
         let parent = self.find(&parent.unwrap_or_default())?;

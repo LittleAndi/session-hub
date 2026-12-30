@@ -4,15 +4,17 @@
 //! with `later`.
 use crate::needs::Questions;
 use crate::rows::Conversation;
-use crate::{App, Light, NeedView, SessionRow, link, needs};
+use crate::{App, Light, NeedView, SessionRow, Setup as SetupView, link, needs, words};
 use hub::client::Event;
 use hub_core::conversation::{Item, Kind};
-use hub_core::session::{Role, Session, State, Update};
-use hub_core::wire::{Answer, Outcome, Request};
+use hub_core::session::{Mode, Role, Session, Setup, State, Update};
+use hub_core::wire::{Answer, NewSession, Outcome, Request};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 pub type Done = Box<dyn FnOnce(Outcome) + Send>;
 /// Asks the hub for something. The answer may come on any thread, also before this returns.
@@ -21,6 +23,9 @@ pub type Ask = Box<dyn Fn(Request, Done)>;
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
 }
+
+/// Stands for all orchestrators that are put away.
+const PUT_AWAY: &str = "put away";
 
 pub struct Window {
     app: Weak<App>,
@@ -31,7 +36,7 @@ pub struct Window {
     selected: String,
     /// What the person has written but not sent, by session.
     drafts: HashMap<String, String>,
-    /// Orchestrators whose sessions are hidden in the list.
+    /// Orchestrators whose sessions are hidden in the list, and `PUT_AWAY` for its place in the list.
     folded: HashSet<String>,
     list: Rc<VecModel<SessionRow>>,
     /// What the person has picked in questions that aren't answered yet, by the need's id.
@@ -57,7 +62,7 @@ impl Window {
             entries: vec![],
             selected: String::new(),
             drafts: HashMap::new(),
-            folded: HashSet::new(),
+            folded: HashSet::from([PUT_AWAY.into()]),
             list,
             questions: HashMap::new(),
         };
@@ -65,6 +70,19 @@ impl Window {
         app.on_choose(|id| with(|w| w.choose(&id)));
         app.on_fold(|id| with(|w| w.fold(&id)));
         app.on_send(|text| with(|w| w.send(&text)));
+        app.set_can_browse(cfg!(windows));
+        app.on_begin_new(|| with(Window::begin_new));
+        app.on_start_new(|| with(Window::start));
+        app.on_browse(browse);
+        app.on_configure(|own, sessions| with(|w| w.configure(&own, &sessions)));
+        app.on_add_repo(|| with(Window::add_repo));
+        app.on_remove_repo(|at| with(|w| w.remove_repo(at as usize)));
+        app.on_set_put_away(|away| {
+            with(|w| {
+                let session = w.selected.clone();
+                w.request(Request::PutAway { session, away }, Window::done);
+            });
+        });
         app.on_interrupt(|| with(Window::interrupt));
         app.on_allow(|| with(|w| w.answer(|_| Some(Answer::Allow))));
         app.on_refuse(|| with(|w| w.answer(|_| Some(Answer::Refuse))));
@@ -89,6 +107,14 @@ impl Window {
                 // What is shown stays until the hub has sent it again.
                 self.entries.clear();
                 self.show_list();
+                // The hub doesn't say when it has sent them all, but it takes no time.
+                slint::Timer::single_shot(Duration::from_millis(300), || {
+                    with(|w| {
+                        if w.entries.is_empty() && !w.app.unwrap().get_claude_missing() {
+                            w.begin_new();
+                        }
+                    });
+                });
             }
             Event::Lost => app.set_connected(false),
             Event::Update(u) => self.update(u),
@@ -203,7 +229,142 @@ impl Window {
         app.set_about(about(s).into());
         app.set_busy(matches!(s.state, State::Working | State::Waiting));
         app.set_in_terminal(s.state == State::Terminal);
+        app.set_runs_with(runs_with(s).into());
+        app.set_orchestrator(s.role == Role::Orchestrator);
+        app.set_put_away(s.put_away);
+        app.set_own(setup_view(&s.setup));
+        app.set_for_sessions(setup_view(s.for_sessions.as_ref().unwrap_or(&s.setup)));
+        let repos: Vec<SharedString> = all_repos(s).iter().map(|f| path_text(f)).collect();
+        app.set_repos(ModelRc::new(VecModel::from(repos)));
         self.show_need();
+    }
+
+    /// Show the form, filled in as the last orchestrator was started.
+    fn begin_new(&mut self) {
+        let app = self.app.unwrap();
+        app.set_making(true);
+        let mut folders: Vec<SharedString> = vec![];
+        let orchestrators = || {
+            let all = self.entries.iter().rev().map(|e| &e.session);
+            all.filter(|s| s.role == Role::Orchestrator)
+        };
+        for f in orchestrators().map(|s| path_text(&s.folder)) {
+            if folders.len() < 3 && !folders.contains(&f) {
+                folders.push(f);
+            }
+        }
+        app.set_recent_folders(ModelRc::new(VecModel::from(folders)));
+        if !app.get_new_own().model.is_empty() {
+            return;
+        }
+        let first = Setup {
+            model: "sonnet".into(),
+            mode: Mode::Manual,
+        };
+        let last = orchestrators().next();
+        let own = last.map_or(&first, |s| &s.setup);
+        app.set_new_own(setup_view(own));
+        let sessions = last.and_then(|s| s.for_sessions.as_ref()).unwrap_or(own);
+        app.set_new_for_sessions(setup_view(sessions));
+    }
+
+    fn start(&mut self) {
+        let app = self.app.unwrap();
+        let folder = PathBuf::from(app.get_new_folder().trim().trim_matches('"'));
+        if !folder.is_absolute() {
+            app.set_new_problem("Give the folder's full path.".into());
+            return;
+        }
+        let name = app.get_new_name().trim().to_string();
+        let new = NewSession {
+            name: if name.is_empty() {
+                name_from(&folder)
+            } else {
+                name
+            },
+            role: Role::Orchestrator,
+            parent: None,
+            folder,
+            setup: setup(&app.get_new_own()),
+            for_sessions: Some(setup(&app.get_new_for_sessions())),
+            brief: String::new(),
+        };
+        app.set_new_problem("".into());
+        app.set_starting(true);
+        self.request(Request::Create(new), |w, outcome| {
+            let app = w.app.unwrap();
+            app.set_starting(false);
+            let id = match outcome {
+                Ok(id) => id.unwrap_or_default(),
+                Err(e) => return app.set_new_problem(e.into()),
+            };
+            let task = app.get_new_task();
+            app.set_making(false);
+            app.set_new_folder("".into());
+            app.set_new_name("".into());
+            app.set_new_task("".into());
+            // The hub tells of a new session before it answers.
+            w.choose(&id);
+            // From here it is a message like any other, and stays in the box if it can't be sent.
+            app.set_draft(task.clone());
+            w.send(&task);
+        });
+    }
+
+    fn configure(&mut self, own: &SetupView, sessions: &SetupView) {
+        let Some(at) = self.find(&self.selected) else {
+            return;
+        };
+        let s = &self.entries[at].session;
+        let is_orchestrator = s.role == Role::Orchestrator;
+        let request = Request::Configure {
+            session: s.id.clone(),
+            setup: setup(own),
+            for_sessions: is_orchestrator.then(|| setup(sessions)),
+        };
+        self.request(request, Window::done);
+    }
+
+    fn add_repo(&mut self) {
+        let app = self.app.unwrap();
+        let folder = PathBuf::from(app.get_new_repo().trim().trim_matches('"'));
+        let Some(at) = self.find(&self.selected) else {
+            return;
+        };
+        let s = &self.entries[at].session;
+        if !folder.is_absolute() {
+            app.set_problem("Give the folder's full path.".into());
+            return;
+        }
+        if all_repos(s).contains(&folder) {
+            app.set_new_repo("".into());
+            return;
+        }
+        let mut repos = s.repos.clone();
+        repos.push(folder);
+        self.set_repos(s.id.clone(), repos);
+    }
+
+    /// `row` 0 is the orchestrator's own folder, which stays.
+    fn remove_repo(&mut self, row: usize) {
+        let Some(at) = self.find(&self.selected) else {
+            return;
+        };
+        let s = &self.entries[at].session;
+        let mut repos = s.repos.clone();
+        if (1..=repos.len()).contains(&row) {
+            repos.remove(row - 1);
+            self.set_repos(s.id.clone(), repos);
+        }
+    }
+
+    fn set_repos(&self, session: String, repos: Vec<PathBuf>) {
+        self.request(Request::Repos { session, repos }, |w, outcome| {
+            if outcome.is_ok() {
+                w.app.unwrap().set_new_repo("".into());
+            }
+            w.done(outcome);
+        });
     }
 
     /// The first thing that the session asks. The next one comes when that is answered.
@@ -358,15 +519,103 @@ fn ends_in_error(items: &[Item]) -> bool {
     items.last().is_some_and(|i| i.kind == Kind::Error)
 }
 
-/// Each orchestrator with its sessions under it, and last those that have none.
+/// Let the person pick a folder. On a thread of its own, since the dialog would stop the window from being drawn.
+fn browse(adding: bool) {
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        later(move |w| {
+            let app = w.app.unwrap();
+            if adding {
+                app.set_new_repo(path_text(&folder));
+            } else {
+                app.set_new_folder(path_text(&folder));
+            }
+        });
+    });
+    let _ = adding;
+}
+
+fn path_text(path: &Path) -> SharedString {
+    path.to_string_lossy().as_ref().into()
+}
+
+/// An orchestrator's own folder first.
+fn all_repos(s: &Session) -> Vec<PathBuf> {
+    std::iter::once(&s.folder)
+        .chain(&s.repos)
+        .cloned()
+        .collect()
+}
+
+fn name_from(folder: &Path) -> String {
+    let last = folder.file_name().unwrap_or(folder.as_os_str());
+    last.to_string_lossy().chars().take(60).collect()
+}
+
+fn setup_view(s: &Setup) -> SetupView {
+    SetupView {
+        model: s.model.as_str().into(),
+        mode: s.mode.word().into(),
+    }
+}
+
+fn setup(v: &SetupView) -> Setup {
+    let mode = serde_json::from_value(v.mode.as_str().into());
+    Setup {
+        model: v.model.as_str().into(),
+        // The window only has the hub's own words, and this is the one that asks.
+        mode: mode.unwrap_or(Mode::Manual),
+    }
+}
+
+/// What Claude Code says that it runs with, and before it has said so what was chosen.
+fn runs_with(s: &Session) -> String {
+    let (model, mode) = match &s.actual {
+        Some(a) => (a.model.as_str(), a.mode.as_str()),
+        None => (s.setup.model.as_str(), s.setup.mode.word()),
+    };
+    let mode = match mode {
+        "plan" => "only plans",
+        "manual" => "asks first",
+        "acceptEdits" => "edits freely",
+        other => other,
+    };
+    format!("{}, {mode}", model.trim_start_matches("claude-"))
+}
+
+/// Each orchestrator with its sessions under it, and last those that are put away.
 fn list(entries: &[Entry], folded: &HashSet<String>) -> Vec<SessionRow> {
+    let is_away = |e: &&Entry| e.session.put_away;
+    let mut rows = part_of_list(entries, folded, false);
+    let away = entries.iter().filter(is_away).count();
+    if away > 0 {
+        let is_folded = folded.contains(PUT_AWAY);
+        rows.push(SessionRow {
+            id: PUT_AWAY.into(),
+            name: format!("Put away ({away})").into(),
+            heading: true,
+            can_fold: true,
+            folded: is_folded,
+            ..Default::default()
+        });
+        if !is_folded {
+            rows.extend(part_of_list(entries, folded, true));
+        }
+    }
+    rows
+}
+
+fn part_of_list(entries: &[Entry], folded: &HashSet<String>, away: bool) -> Vec<SessionRow> {
     let mut rows = vec![];
     let parent_of = |e: &Entry| {
         let parent = e.session.parent.as_ref()?;
         entries.iter().position(|p| &p.session.id == parent)
     };
     for (at, top) in entries.iter().enumerate() {
-        if parent_of(top).is_some() {
+        if parent_of(top).is_some() || top.session.put_away != away {
             continue;
         }
         let own: Vec<&Entry> = entries
@@ -408,6 +657,14 @@ fn light(e: &Entry) -> Light {
         State::Waiting => Light::Waiting,
         State::Working => Light::Working,
         _ if e.failed => Light::Failed,
+        _ if e
+            .session
+            .reported
+            .as_ref()
+            .is_some_and(|r| r.kind == "DONE") =>
+        {
+            Light::Done
+        }
         State::Idle => Light::Ready,
         State::Stopped | State::Queued | State::Terminal => Light::Off,
     }
@@ -417,7 +674,7 @@ fn light(e: &Entry) -> Light {
 fn weight(l: Light) -> u8 {
     match l {
         Light::Off => 0,
-        Light::Ready => 1,
+        Light::Ready | Light::Done => 1,
         Light::Working => 2,
         Light::Failed => 3,
         Light::Waiting => 4,
@@ -426,6 +683,11 @@ fn weight(l: Light) -> u8 {
 
 fn state_in_words(e: &Entry) -> SharedString {
     let failed = e.failed;
+    let resting = matches!(e.session.state, State::Idle | State::Stopped) && !failed;
+    // What came of its work says more than that it rests.
+    if let Some(r) = e.session.reported.as_ref().filter(|_| resting) {
+        return words::of_report(&r.kind, &r.summary).into();
+    }
     match e.session.state {
         State::Waiting => "needs you",
         State::Working => "working",
@@ -484,6 +746,22 @@ mod tests {
         let rows = list(&all, &folded);
         assert_eq!(rows[0].light, Light::Waiting);
         assert!(rows.iter().all(|r| r.name != "1412-gift-cards"));
+    }
+
+    #[test]
+    fn what_is_put_away_is_last_and_folded() {
+        let mut all = entries();
+        all[0].session.put_away = true;
+        let mut folded = HashSet::from([PUT_AWAY.to_string()]);
+        let rows = list(&all, &folded);
+        assert_eq!(rows.last().unwrap().name, "Put away (1)");
+        assert!(
+            rows.iter()
+                .all(|r| r.name != "checkout" && r.name != "1415-vat")
+        );
+        folded.clear();
+        // The heading is one more.
+        assert_eq!(list(&all, &folded).len(), all.len() + 1);
     }
 
     #[test]

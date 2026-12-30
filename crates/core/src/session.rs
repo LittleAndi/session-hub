@@ -93,8 +93,21 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual: Option<Actual>,
     pub state: State,
+    /// The last thing it reported to its orchestrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<Reported>,
+    /// The person is finished with this orchestrator. It is kept, and comes back if someone writes to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub put_away: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<Need>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reported {
+    /// `DONE`, `QUESTION` and so on.
+    pub kind: String,
+    pub summary: String,
 }
 
 /// A permission request, or a question when the tool is `AskUserQuestion`.

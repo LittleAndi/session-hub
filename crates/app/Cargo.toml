@@ -16,5 +16,9 @@ pulldown-cmark.workspace = true
 serde_json.workspace = true
 slint.workspace = true
 
+# For the folder dialog, which is Windows' own.
+[target.'cfg(windows)'.dependencies]
+rfd.workspace = true
+
 [build-dependencies]
 slint-build.workspace = true

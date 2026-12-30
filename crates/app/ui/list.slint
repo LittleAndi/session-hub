@@ -1,8 +1,8 @@
 // The orchestrators on the left, each with its sessions under it.
-import { ListView } from "std-widgets.slint";
+import { ListView, Button } from "std-widgets.slint";
 import { Look } from "look.slint";
 
-export enum Light { off, ready, working, waiting, failed }
+export enum Light { off, ready, done, working, waiting, failed }
 export struct SessionRow {
     id: string,
     name: string,
@@ -10,6 +10,8 @@ export struct SessionRow {
     about: string,
     light: Light,
     child: bool,
+    // Not a session, but the heading over the orchestrators that are put away.
+    heading: bool,
     can-fold: bool,
     folded: bool,
 }
@@ -25,7 +27,7 @@ component Row inherits Rectangle {
     accessible-label: s.name + ", " + s.about;
     accessible-action-default => { root.choose(); }
 
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { if (s.heading) { root.fold(); } else { root.choose(); } } }
     HorizontalLayout {
         padding-left: s.child ? 30px : 6px;
         padding-right: 10px;
@@ -41,7 +43,7 @@ component Row inherits Rectangle {
                 Text { text: s.folded ? "▸" : "▾"; color: Look.dim; font-size: 12px; }
             }
         }
-        VerticalLayout {
+        if !s.heading: VerticalLayout {
             alignment: center;
             Rectangle {
                 width: 8px;
@@ -49,7 +51,7 @@ component Row inherits Rectangle {
                 border-radius: 4px;
                 border-width: s.light == Light.off ? 1px : 0px;
                 border-color: Look.dim;
-                background: s.light == Light.waiting ? Look.warn : s.light == Light.working ? Look.accent : s.light == Light.failed ? Look.bad : s.light == Light.ready ? Look.good : transparent;
+                background: s.light == Light.waiting ? Look.warn : s.light == Light.working ? Look.accent : s.light == Light.failed ? Look.bad : s.light == Light.ready ? Look.good : s.light == Light.done ? Look.dim : transparent;
             }
         }
         VerticalLayout {
@@ -57,12 +59,12 @@ component Row inherits Rectangle {
             horizontal-stretch: 1;
             Text {
                 text: s.name;
-                color: Look.text;
+                color: s.heading ? Look.dim : Look.text;
                 font-size: 13px;
                 font-weight: s.child ? 400 : 600;
                 overflow: elide;
             }
-            Text {
+            if s.about != "": Text {
                 text: s.about;
                 color: s.light == Light.waiting ? Look.warn : s.light == Light.failed ? Look.bad : Look.dim;
                 font-size: 11px;
@@ -77,6 +79,7 @@ export component SessionList inherits Rectangle {
     in property <string> selected;
     callback choose(id: string);
     callback fold(id: string);
+    callback new();
     background: Look.side;
 
     VerticalLayout {
@@ -89,6 +92,10 @@ export component SessionList inherits Rectangle {
                 choose => { root.choose(s.id); }
                 fold => { root.fold(s.id); }
             }
+        }
+        HorizontalLayout {
+            padding: 10px;
+            Button { text: "New orchestrator"; clicked => { root.new(); } }
         }
     }
 }

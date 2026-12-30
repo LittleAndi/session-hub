@@ -483,6 +483,11 @@ fn an_orchestrator_starts_a_session_and_hears_from_it() {
         "You said: [hub] Automated report from session 1412-gåvor: DONE: All good\n\nMerged",
     );
     child.until("done", |w| w.state == State::Idle);
+    let reported = session(&hub, "1412-gåvor").reported.unwrap();
+    assert_eq!(
+        (reported.kind.as_str(), reported.summary.as_str()),
+        ("DONE", "All good")
+    );
     assert_eq!(child.items[0].kind, Kind::Report);
     assert!(
         child.items[0]
@@ -1235,5 +1240,26 @@ fn a_delivery_without_a_worktree_does_not_start() {
             .iter()
             .any(|i| i.text == "You have sent 1 messages.")
     );
+    quit(&hub);
+}
+
+#[test]
+fn an_orchestrator_is_put_away_and_comes_back() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let mut child = Window::on_only(&hub, "x");
+    send(&hub, &id, &start("x", "exploration", "permission")).unwrap();
+    child.until("asking", |w| w.state == State::Waiting);
+    let put_away = |session: &String, away| {
+        let session = session.clone();
+        hub.ask(Request::PutAway { session, away })
+    };
+    assert!(put_away(&session(&hub, "x").id, true).is_err());
+    put_away(&id, true).unwrap();
+    child.until("ended", |w| w.state == State::Stopped);
+    assert!(session(&hub, "Beställningar").put_away);
+    send(&hub, &id, "hello").unwrap();
+    assert!(!session(&hub, "Beställningar").put_away);
     quit(&hub);
 }

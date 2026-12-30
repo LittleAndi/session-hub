@@ -300,6 +300,7 @@ export component Conversation inherits Rectangle {
     public function show-end() {
         root.follow = true;
         list.ensure-row-visible(root.rows.length - 1, ScrollBehavior.instant);
+        again.running = true;
     }
     // Call this after the rows have changed.
     public function grew() {
@@ -345,6 +346,17 @@ export component Conversation inherits Rectangle {
         interval: 50ms;
         running: false;
         triggered => { self.running = false; root.look-where(); }
+    }
+    // The height of a new row is a guess until it has been drawn. The first one that doesn't fit would stay out of view.
+    again := Timer {
+        interval: 30ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if (root.follow) {
+                list.ensure-row-visible(root.rows.length - 1, ScrollBehavior.instant);
+            }
+        }
     }
     if root.rows.length <= 1: Text {
         text: root.when-empty;

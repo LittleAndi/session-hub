@@ -84,6 +84,15 @@ fn of_other_call(name: &str, input: &Value) -> String {
     }
 }
 
+/// A session's last report, for its line in the list.
+pub fn of_report(kind: &str, summary: &str) -> String {
+    let mut kind = kind_in_words(kind);
+    if let Some(first) = kind.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    format!("{kind}: {}", first_line(summary))
+}
+
 /// The kinds of report are the ones the delivery skills use.
 fn kind_in_words(kind: &str) -> String {
     match kind {

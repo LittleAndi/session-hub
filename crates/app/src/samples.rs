@@ -1,6 +1,6 @@
 //! Made-up conversations for looking at the window without Claude Code. `session-hub --samples` shows them.
 use hub_core::conversation::{Item, Kind, describe_tool};
-use hub_core::session::{Mode, Need, Role, Session, Setup, State};
+use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State};
 use serde_json::{Value, json};
 
 pub struct Sample {
@@ -33,7 +33,8 @@ pub fn samples() -> Vec<Sample> {
             Some("checkout"),
             Idle,
             slow_cart(),
-        ),
+        )
+        .reporting("DONE", "The cart asks for stock once per row"),
         sample(
             "stock-service",
             Orchestrator,
@@ -77,6 +78,8 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
         for_sessions: None,
         actual: None,
         state,
+        reported: None,
+        put_away: false,
         needs: vec![],
     };
     let writing = "";
@@ -90,6 +93,13 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
 impl Sample {
     fn writing(self, writing: &'static str) -> Self {
         Self { writing, ..self }
+    }
+    fn reporting(mut self, kind: &str, summary: &str) -> Self {
+        self.session.reported = Some(Reported {
+            kind: kind.into(),
+            summary: summary.into(),
+        });
+        self
     }
     fn needing(mut self, needs: Vec<Need>) -> Self {
         self.session.needs = needs;
