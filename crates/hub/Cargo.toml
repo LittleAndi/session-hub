@@ -9,5 +9,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[bin]]
+name = "claude-stand-in"
+path = "stand-in/main.rs"
+test = false
+doc = false
+
 [dependencies]
+hub-core.workspace = true
+serde_json.workspace = true
 uuid.workspace = true

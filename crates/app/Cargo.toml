@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 hub-core.workspace = true
 pulldown-cmark.workspace = true
+serde_json.workspace = true
 slint.workspace = true
 
 [build-dependencies]

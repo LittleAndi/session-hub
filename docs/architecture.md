@@ -28,6 +28,9 @@ These cost time to find. Keep them in mind when writing the real version.
 - Pass the role's instructions and the MCP settings as files. `claude.cmd` can't take line breaks in an argument, and a token on the command line is visible to other programs.
 - Use `--resume` only when a transcript exists, otherwise `--session-id`.
 - Permission requests and questions arrive as `can_use_tool` control requests when `--permission-prompt-tool stdio` is set.
+- A refused API request ends the turn with `subtype: "success"` and `is_error: true`. Only `is_error` tells.
+- An interrupt during a permission request withdraws it with `control_cancel_request`. The turn then ends as `error_during_execution`, with a diagnostic for its error text that isn't meant for people.
+- `set_model` and `set_permission_mode` control requests change a running session.
 
 **Windows**
 - Each copy of a socket keeps its own read timeout. Clear it on the copy that reads, or the hub goes deaf after a few seconds.

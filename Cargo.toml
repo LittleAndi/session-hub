@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# So that `cargo run` opens the window: the hub crate has a program too, for its tests.
+default-members = ["crates/app"]
 
 [workspace.package]
 version = "0.1.0"

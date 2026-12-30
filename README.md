@@ -16,12 +16,14 @@ cargo run --release --locked
 
 The first build downloads a few hundred packages from crates.io. If the linker is missing, open Visual Studio Installer and add "Desktop development with C++".
 
+To look at the window with made-up conversations, without Claude Code: `cargo run --release --locked -- --samples`.
+
 ## Where things are
 
 | Folder | What |
 | --- | --- |
 | `crates/core` | Conversations, Claude Code's messages, and where files live. Shared by the hub and the window. |
-| `crates/hub` | The hub: starts and owns the Claude Code sessions. |
+| `crates/hub` | The hub: starts and owns the Claude Code sessions. Its tests run against a stand-in for Claude Code in `stand-in`. |
 | `crates/app` | The program and its Slint window. |
 | `docs` | [How it fits together](docs/architecture.md) and [what has been decided](docs/decisions.md). |
 
