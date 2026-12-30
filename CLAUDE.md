@@ -31,3 +31,5 @@ For a change to the window, also run it with realistic sample conversations, loo
 ## Planning
 
 Work is planned as GitHub issues and milestones. One issue is one pull request, which closes it with `Closes #n`. Follow-ups become issues, not TODO comments.
+
+Claude may squash-merge its own pull requests here once CI is green and no question to the owner is open.
