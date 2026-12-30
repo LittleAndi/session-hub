@@ -2,16 +2,42 @@
 mod common;
 
 use common::{Folder, STAND_IN};
-use hub::hub::{Config, Hub, NewSession, StartError};
+use hub::hub::{Config, Hub, StartError};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Role, State, Update};
+use hub_core::wire::{NewSession, Request};
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 fn hub_in(folder: &Folder) -> Hub {
     Hub::start(config(folder)).unwrap()
+}
+
+fn create(hub: &Hub, new: NewSession) -> Result<String, String> {
+    hub.ask(Request::Create(new)).map(Option::unwrap)
+}
+
+fn send(hub: &Hub, session: &str, text: &str) -> Result<(), String> {
+    let (session, text) = (session.into(), text.into());
+    hub.ask(Request::Send { session, text }).map(drop)
+}
+
+fn stop(hub: &Hub, session: &str) {
+    let session = session.into();
+    hub.ask(Request::Stop { session }).unwrap();
+}
+
+fn quit(hub: &Hub) {
+    hub.ask(Request::Quit).unwrap();
+    hub.wait();
+}
+
+fn updates(hub: &Hub) -> Receiver<Update> {
+    let (tx, rx) = channel();
+    hub.subscribe(move |u| tx.send(u.clone()).is_ok());
+    rx
 }
 
 fn config(folder: &Folder) -> Config {
@@ -48,7 +74,7 @@ struct Window {
 impl Window {
     fn on(hub: &Hub) -> Self {
         Window {
-            updates: hub.subscribe(),
+            updates: updates(hub),
             items: vec![],
             live: String::new(),
             state: State::Stopped,
@@ -97,14 +123,14 @@ fn a_session_answers_stops_and_goes_on() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "hej åäö").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "hej åäö").unwrap();
     window.until_said("You said: hej åäö");
     assert_eq!(window.items[0], Item::new(Kind::User, "", "hej åäö"));
 
-    hub.stop(&id).unwrap();
+    stop(&hub, &id);
     // Sent while the old process may still be ending, which has to wait its turn.
-    hub.send(&id, "count").unwrap();
+    send(&hub, &id, "count").unwrap();
     window.until_said("You have sent 2 messages.");
     assert!(
         window.items.iter().all(|i| i.kind != Kind::Error),
@@ -115,7 +141,7 @@ fn a_session_answers_stops_and_goes_on() {
     // A window that comes later sees the same.
     let mut late = Window::on(&hub);
     late.until("everything", |w| w.items == window.items);
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -123,12 +149,12 @@ fn a_message_during_a_turn_gets_its_answer() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "tool").unwrap();
-    hub.send(&id, "more").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "tool").unwrap();
+    send(&hub, &id, "more").unwrap();
     window.until_said("You said: more");
     assert!(window.items.iter().any(|i| i.text == "It says **Hello**."));
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -136,8 +162,8 @@ fn a_death_shows_in_the_conversation() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "die").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "die").unwrap();
     window.until("dead", |w| {
         w.items.last().is_some_and(|i| i.kind == Kind::Error)
     });
@@ -150,9 +176,9 @@ fn a_death_shows_in_the_conversation() {
     assert_eq!((window.state, window.live.as_str()), (State::Stopped, ""));
 
     // It isn't lost for that.
-    hub.send(&id, "hello").unwrap();
+    send(&hub, &id, "hello").unwrap();
     window.until_said("You said: hello");
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -160,10 +186,10 @@ fn a_failed_turn_is_told_once() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "fail").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "fail").unwrap();
     window.until("failed", |w| w.state == State::Idle && w.items.len() > 1);
-    hub.send(&id, "hello").unwrap();
+    send(&hub, &id, "hello").unwrap();
     window.until_said("You said: hello");
     let errors: Vec<_> = window
         .items
@@ -172,7 +198,7 @@ fn a_failed_turn_is_told_once() {
         .collect();
     assert_eq!(errors.len(), 1, "{errors:#?}");
     assert_eq!(errors[0].title, "The turn failed");
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -180,14 +206,14 @@ fn an_interrupt_withdraws_what_was_asked() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "permission").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "permission").unwrap();
     window.until("asked", |w| w.state == State::Waiting && w.needs == 1);
-    hub.interrupt(&id).unwrap();
+    hub.ask(Request::Interrupt { session: id }).unwrap();
     window.until("interrupted", |w| w.state == State::Idle);
     assert_eq!(window.needs, 0);
     assert_eq!(*window.last(), Item::new(Kind::Note, "", "Interrupted"));
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -198,14 +224,14 @@ fn what_cannot_be_done_is_said() {
         folder: folder.0.join("nowhere"),
         ..session_in(&folder)
     };
-    assert!(hub.create(gone).unwrap_err().contains("nowhere"));
+    assert!(create(&hub, gone).unwrap_err().contains("nowhere"));
     let nameless = NewSession {
         name: " ".into(),
         ..session_in(&folder)
     };
-    assert!(hub.create(nameless).is_err());
-    assert!(hub.send("no-such-id", "hello").is_err());
-    hub.quit();
+    assert!(create(&hub, nameless).is_err());
+    assert!(send(&hub, "no-such-id", "hello").is_err());
+    quit(&hub);
 
     let missing = Config {
         claude: Some(folder.0.join("no-claude")),
@@ -213,16 +239,16 @@ fn what_cannot_be_done_is_said() {
     };
     let hub = Hub::start(missing).unwrap();
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
     assert!(
-        hub.send(&id, "hello")
+        send(&hub, &id, "hello")
             .unwrap_err()
             .contains("did not start")
     );
     // The text stays with the window, so it isn't in the conversation.
     window.until("created", |w| w.state == State::Stopped);
     assert!(window.items.is_empty());
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -231,8 +257,8 @@ fn only_one_hub() {
     let hub = hub_in(&folder);
     let second = Hub::start(config(&folder));
     assert!(matches!(second, Err(StartError::AlreadyRunning)));
-    hub.quit();
-    hub_in(&folder).quit();
+    quit(&hub);
+    quit(&hub_in(&folder));
 }
 
 #[test]
@@ -240,11 +266,11 @@ fn ending_the_hub_cuts_a_turn_short() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "slow").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "slow").unwrap();
     window.until("writing", |w| !w.live.is_empty());
     let asked = Instant::now();
-    hub.quit();
+    quit(&hub);
     // The text takes four seconds.
     assert!(
         asked.elapsed() < Duration::from_secs(3),
@@ -260,12 +286,12 @@ fn the_log_has_no_conversation() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "secret plans").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "secret plans").unwrap();
     window.until_said("You said: secret plans");
-    hub.send(&id, "die").unwrap();
+    send(&hub, &id, "die").unwrap();
     window.until("dead", |w| w.state == State::Stopped);
-    hub.quit();
+    quit(&hub);
     let log = std::fs::read_to_string(folder.0.join("data").join("hub.log")).unwrap();
     for what in [
         "hub started",
@@ -283,7 +309,7 @@ fn the_log_has_no_conversation() {
 
 /// Every session as a window that has just opened gets it.
 fn all(hub: &Hub, sessions: usize) -> Vec<Update> {
-    let updates = hub.subscribe();
+    let updates = updates(hub);
     let next = || updates.recv_timeout(Duration::from_secs(20)).unwrap();
     (0..sessions).map(|_| next()).collect()
 }
@@ -293,31 +319,31 @@ fn everything_is_back_after_a_restart() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let parent = hub.create(session_in(&folder)).unwrap();
+    let parent = create(&hub, session_in(&folder)).unwrap();
     let child = NewSession {
         name: "1412-gift-cards".into(),
         role: Role::Delivery,
         parent: Some(parent.clone()),
         ..session_in(&folder)
     };
-    hub.create(child).unwrap();
-    hub.send(&parent, "tool").unwrap();
+    create(&hub, child).unwrap();
+    send(&hub, &parent, "tool").unwrap();
     window.until_said("It says **Hello**.");
-    hub.stop(&parent).unwrap();
+    stop(&hub, &parent);
     window.until("stopped", |w| w.state == State::Stopped);
     let before = all(&hub, 2);
-    hub.quit();
+    quit(&hub);
 
     let hub = hub_in(&folder);
     assert_eq!(all(&hub, 2), before);
     let mut window = Window::on(&hub);
-    hub.send(&parent, "count").unwrap();
+    send(&hub, &parent, "count").unwrap();
     window.until("answered", |w| {
         w.items
             .iter()
             .any(|i| i.text == "You have sent 2 messages.")
     });
-    hub.quit();
+    quit(&hub);
 }
 
 /// Windows can't remove a folder that a running process works in, which shows whether the session is gone.
@@ -359,7 +385,7 @@ fn sessions_end_when_the_hub_is_killed() {
     };
     assert_eq!(session.state, State::Stopped);
     assert_eq!(items, [Item::new(Kind::User, "", "slow")]);
-    hub.quit();
+    quit(&hub);
 }
 
 #[test]
@@ -372,8 +398,8 @@ fn a_hub_to_kill() {
     let folder = std::mem::ManuallyDrop::new(Folder(path.into()));
     let hub = hub_in(&folder);
     let mut window = Window::on(&hub);
-    let id = hub.create(session_in(&folder)).unwrap();
-    hub.send(&id, "slow").unwrap();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "slow").unwrap();
     window.until("writing", |w| !w.live.is_empty());
     println!("writing now");
     std::thread::sleep(Duration::from_secs(60));

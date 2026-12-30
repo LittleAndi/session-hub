@@ -9,9 +9,12 @@ use crate::store::{Record, Store, VERSION};
 use hub_core::claude::{claude_path, projects_dir, transcript_in};
 use hub_core::conversation::{Item, Kind, items_of};
 use hub_core::session::{Need, Role, Session, State, Update};
+pub use hub_core::wire::NewSession;
+use hub_core::wire::{Outcome, Request};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,18 +30,6 @@ pub struct Config {
     pub claude: Option<PathBuf>,
     /// Another folder than `~/.claude`, for tests.
     pub claude_config: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug)]
-pub struct NewSession {
-    pub name: String,
-    pub role: Role,
-    pub parent: Option<String>,
-    pub folder: PathBuf,
-    pub model: String,
-    pub permission_mode: String,
-    /// What it was started to do. Empty for one that the person started.
-    pub brief: String,
 }
 
 #[derive(Debug)]
@@ -63,20 +54,19 @@ impl std::error::Error for StartError {}
 type Answer<T> = Result<T, String>;
 
 enum Message {
-    Create(NewSession, Sender<Answer<String>>),
-    Send(String, String, Sender<Answer<()>>),
-    Interrupt(String, Sender<Answer<()>>),
-    Stop(String, Sender<Answer<()>>),
-    Subscribe(Sender<Update>),
-    Quit,
+    Ask(Request, Sender<Outcome>),
+    Subscribe(Window),
     /// From the process with this number.
     Output(String, u64, Output),
 }
 
+/// Takes updates until it says no.
+type Window = Box<dyn FnMut(&Update) -> bool + Send>;
+
 /// A running hub.
 pub struct Hub {
     queue: Sender<Message>,
-    thread: JoinHandle<()>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Hub {
@@ -102,46 +92,30 @@ impl Hub {
         inner.log.note("hub started");
         inner.load();
         let thread = std::thread::spawn(move || inner.run(&messages));
-        Ok(Hub { queue, thread })
+        Ok(Hub {
+            queue,
+            thread: Mutex::new(Some(thread)),
+        })
     }
 
-    /// Make a session. It gets a process at its first message. Gives its id.
-    pub fn create(&self, new: NewSession) -> Answer<String> {
-        self.ask(|reply| Message::Create(new, reply))
-    }
-
-    /// Ok means that the hub has taken the message, and shows it in the conversation.
-    pub fn send(&self, session: &str, text: &str) -> Answer<()> {
-        self.ask(|reply| Message::Send(session.into(), text.into(), reply))
-    }
-
-    /// Stop what a session is doing, but keep it running.
-    pub fn interrupt(&self, session: &str) -> Answer<()> {
-        self.ask(|reply| Message::Interrupt(session.into(), reply))
-    }
-
-    /// End a session's process. The next message starts it again.
-    pub fn stop(&self, session: &str) -> Answer<()> {
-        self.ask(|reply| Message::Stop(session.into(), reply))
-    }
-
-    /// Everything there is, and then every change.
-    pub fn subscribe(&self) -> Receiver<Update> {
+    /// Wait for what comes of a request. For `Quit` that is when the hub begins to end.
+    pub fn ask(&self, request: Request) -> Outcome {
         let (tx, rx) = channel();
-        let _ = self.queue.send(Message::Subscribe(tx));
-        rx
-    }
-
-    /// End every session and then the hub.
-    pub fn quit(self) {
-        let _ = self.queue.send(Message::Quit);
-        let _ = self.thread.join();
-    }
-
-    fn ask<T>(&self, message: impl FnOnce(Sender<Answer<T>>) -> Message) -> Answer<T> {
-        let (tx, rx) = channel();
-        let _ = self.queue.send(message(tx));
+        let _ = self.queue.send(Message::Ask(request, tx));
         rx.recv().unwrap_or(Err("The hub has stopped.".into()))
+    }
+
+    /// Everything there is, and then every change, until `window` gives false.
+    pub fn subscribe(&self, window: impl FnMut(&Update) -> bool + Send + 'static) {
+        let _ = self.queue.send(Message::Subscribe(Box::new(window)));
+    }
+
+    /// Returns when the hub has ended.
+    pub fn wait(&self) {
+        let thread = self.thread.lock().unwrap().take();
+        if let Some(t) = thread {
+            let _ = t.join();
+        }
     }
 }
 
@@ -151,7 +125,7 @@ struct Inner {
     config: Config,
     queue: Sender<Message>,
     sessions: Vec<Run>,
-    windows: Vec<Sender<Update>>,
+    windows: Vec<Window>,
     /// How many processes have been started, to tell them apart.
     processes: u64,
     quitting: bool,
@@ -184,34 +158,15 @@ impl Inner {
     }
 
     fn handle(&mut self, message: Message) {
-        // Nobody may be waiting for an answer any more, which is fine.
         match message {
-            Message::Create(new, reply) => {
-                let _ = reply.send(self.create(new));
+            Message::Ask(request, reply) => {
+                let outcome = self.ask(request);
+                // Nobody may be waiting for it any more, which is fine.
+                let _ = reply.send(outcome);
             }
-            Message::Send(id, text, reply) => {
-                let done = self.find(&id).and_then(|at| self.send(at, &text));
-                let _ = reply.send(done);
-            }
-            Message::Interrupt(id, reply) => {
-                let done = self.find(&id).map(|at| self.interrupt(at));
-                let _ = reply.send(done);
-            }
-            Message::Stop(id, reply) => {
-                let done = self.find(&id).map(|at| self.stop(at));
-                let _ = reply.send(done);
-            }
-            Message::Subscribe(window) => {
-                for r in &self.sessions {
-                    let _ = window.send(r.whole());
-                }
-                self.windows.push(window);
-            }
-            Message::Quit => {
-                self.log.note("hub is ending");
-                self.quitting = true;
-                for at in 0..self.sessions.len() {
-                    self.stop(at);
+            Message::Subscribe(mut window) => {
+                if self.sessions.iter().all(|r| window(&r.whole())) {
+                    self.windows.push(window);
                 }
             }
             Message::Output(id, number, output) => {
@@ -227,13 +182,38 @@ impl Inner {
         }
     }
 
+    fn ask(&mut self, request: Request) -> Outcome {
+        match request {
+            Request::Create(new) => return self.create(new).map(Some),
+            Request::Send { session, text } => {
+                let at = self.find(&session)?;
+                self.send(at, &text)?;
+            }
+            Request::Interrupt { session } => {
+                let at = self.find(&session)?;
+                self.interrupt(at);
+            }
+            Request::Stop { session } => {
+                let at = self.find(&session)?;
+                self.stop(at);
+            }
+            Request::Ping => {}
+            Request::Quit => {
+                self.log.note("hub is ending");
+                self.quitting = true;
+                (0..self.sessions.len()).for_each(|at| self.stop(at));
+            }
+        }
+        Ok(None)
+    }
+
     fn find(&self, id: &str) -> Answer<usize> {
         let at = self.sessions.iter().position(|r| r.record.session.id == id);
         at.ok_or("There is no such session.".into())
     }
 
     fn tell(&mut self, update: &Update) {
-        self.windows.retain(|w| w.send(update.clone()).is_ok());
+        self.windows.retain_mut(|w| w(update));
     }
 
     /// Something other than the conversation changed.

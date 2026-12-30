@@ -3,3 +3,4 @@ pub mod claude;
 pub mod conversation;
 pub mod paths;
 pub mod session;
+pub mod wire;
