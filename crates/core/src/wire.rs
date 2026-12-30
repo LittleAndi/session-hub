@@ -67,6 +67,13 @@ pub enum Request {
     Interrupt { session: String },
     /// End a session's process. The next message starts it again.
     Stop { session: String },
+    /// End a session's process and leave the conversation to a terminal. The reply is what to run there, as JSON, and
+    /// it can be run once the session's state is `Terminal`.
+    #[serde(rename = "to terminal")]
+    ToTerminal { session: String },
+    /// Take a conversation back from a terminal, once it has been closed there.
+    #[serde(rename = "from terminal")]
+    FromTerminal { session: String },
     /// Start an orchestrator's process without saying anything, to learn its commands. It costs no tokens. Other
     /// sessions have had their brief already.
     Wake { session: String },

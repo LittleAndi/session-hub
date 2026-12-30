@@ -20,6 +20,8 @@
 //!
 //! With a file `api-key` in Claude Code's folder it says that it runs on a key, as with a key helper in the settings.
 //!
+//! `agents` as an argument prints the file `open.json` from there: the sessions that are open in terminals.
+//!
 //! Anything else is answered with `You said: …`.
 use hub_core::claude::{projects_dir, transcript_in};
 use serde_json::{Value, json};
@@ -53,6 +55,12 @@ fn main() {
         let at = args.iter().position(|a| a == flag)?;
         args.get(at + 1).cloned()
     };
+    if args.first().is_some_and(|a| a == "agents") {
+        // What is open in terminals. A test writes it.
+        let open = std::fs::read_to_string(projects_dir().with_file_name("open.json"));
+        println!("{}", open.unwrap_or("[]".into()));
+        return;
+    }
     if args.iter().any(|a| a == "--bare") {
         refuse("--bare ignores the subscription's sign-in");
     }

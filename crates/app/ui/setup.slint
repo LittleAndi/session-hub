@@ -171,6 +171,8 @@ export component Settings inherits Rectangle {
     callback add-repo();
     callback remove-repo(int);
     callback set-put-away(bool);
+    in property <bool> can-open;
+    callback to-terminal();
     background: Look.side;
     vertical-stretch: 0;
 
@@ -188,6 +190,11 @@ export component Settings inherits Rectangle {
             if root.orchestrator: SetupPicker {
                 setup: root.for-sessions;
                 changed(s) => { root.configure(root.own, s); }
+            }
+            Rectangle { height: 4px; }
+            HorizontalLayout {
+                alignment: start;
+                Button { text: "Open in a terminal"; enabled: root.can-open; clicked => { root.to-terminal(); } }
             }
         }
         if root.orchestrator: VerticalLayout {

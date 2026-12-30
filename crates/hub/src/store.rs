@@ -38,6 +38,9 @@ pub struct Record {
     /// How many times in a row a hub has gone on with a turn without the turn ever finishing.
     #[serde(default)]
     pub resumed: u32,
+    /// How long Claude Code's transcript was when the session was opened in a terminal. What comes after is new.
+    #[serde(default)]
+    pub transcript_length: u64,
 }
 
 /// What a report can be about. The delivery skills in claude-skills use the same words.
@@ -219,6 +222,7 @@ mod tests {
             in_turn: true,
             unanswered: vec!["hi".into()],
             resumed: 1,
+            transcript_length: 0,
         }
     }
 

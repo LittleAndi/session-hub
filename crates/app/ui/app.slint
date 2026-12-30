@@ -45,6 +45,9 @@ export component App inherits Window {
     in property <bool> busy;
     in property <bool> in-terminal;
     callback interrupt();
+    in property <bool> can-open;
+    callback to-terminal();
+    callback from-terminal();
     // What it runs with, in a few words.
     in property <string> runs-with;
     in-out property <bool> settings-open;
@@ -206,6 +209,8 @@ export component App inherits Window {
                     }
                     if root.settings-open: Settings {
                         orchestrator: root.orchestrator;
+                        can-open: root.can-open;
+                        to-terminal => { root.to-terminal(); }
                         put-away: root.put-away;
                         own: root.own;
                         for-sessions: root.for-sessions;
@@ -259,7 +264,26 @@ export component App inherits Window {
                             root.send(text);
                         }
                     }
+                    if root.in-terminal: HorizontalLayout {
+                        padding: 14px;
+                        padding-left: 20px;
+                        spacing: 12px;
+                        Text {
+                            text: "This conversation is open in a terminal. When you have ended it there with /exit, take it back and go on here.";
+                            color: Look.dim;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button { text: "Take it back"; primary: true; clicked => { root.from-terminal(); } }
+                        }
+                    }
                     HorizontalLayout {
+                        visible: !root.in-terminal;
+                        height: root.in-terminal ? 0px : self.preferred-height;
                         padding: 10px;
                         padding-left: 14px;
                         padding-right: 14px;
@@ -282,7 +306,7 @@ export component App inherits Window {
                             font-size: 14px;
                             enabled: !root.in-terminal;
                             text <=> root.draft;
-                            placeholder-text: root.in-terminal ? "This conversation is open in a terminal" : "Enter sends, Shift+Enter makes a new line";
+                            placeholder-text: "Enter sends, Shift+Enter makes a new line";
                             key-pressed(e) => {
                                 if (menu.key(e, self.text) == EventResult.accept) {
                                     return accept;

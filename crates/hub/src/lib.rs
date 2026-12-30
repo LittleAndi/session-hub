@@ -8,5 +8,6 @@ mod process;
 mod roles;
 pub mod server;
 pub mod store;
+pub mod terminal;
 mod tools;
 pub mod worktree;

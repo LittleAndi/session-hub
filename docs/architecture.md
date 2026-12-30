@@ -12,7 +12,7 @@ window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  cl
 
 **The window** shows what the hub has and sends what the person does. It holds nothing that matters, so closing it stops nothing.
 
-**A session** is an ordinary Claude Code session run with `claude -p`. Its conversation can be opened in a terminal with `claude --resume` and brought back.
+**A session** is an ordinary Claude Code session run with `claude -p`. Its conversation can be opened in a terminal with `claude --resume` and brought back. The hub ends its own process first, and the window opens the terminal. Afterwards what was said there is read from Claude Code's transcript, from where it ended before.
 
 **The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own. A report is saved before it is passed on, so one that can't be delivered waits for the orchestrator's next message.
 
@@ -63,6 +63,7 @@ These cost time to find. Keep them in mind when writing the real version.
 
 **Two writers**
 - Two processes must never write one conversation. Wait for the old one to end before resuming or opening a terminal, and hold a lock file so that only one hub runs.
+- `claude agents --json --all` lists the sessions that are open in terminals, each with a `pid`. One that still asks whether to trust a folder isn't listed yet.
 
 **Losing things**
 - The window keeps the text until the hub has confirmed it.

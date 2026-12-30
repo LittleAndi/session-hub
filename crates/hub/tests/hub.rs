@@ -3,12 +3,14 @@ mod common;
 
 use common::{Folder, STAND_IN};
 use hub::hub::{Config, Hub, IDLE, SESSIONS, StartError};
+use hub::terminal::InTerminal;
 use hub_core::account::Account;
+use hub_core::claude::transcript_in;
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 use hub_core::wire::{Answer, NewSession, Request};
 use serde_json::json;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -1425,5 +1427,74 @@ fn it_shows_what_the_sessions_run_on() {
     send(&hub, &id, "hello").unwrap();
     window.until_said("You said: hello");
     assert_eq!(key().as_deref(), Some("apiKeyHelper"));
+    quit(&hub);
+}
+
+/// What Claude Code would write if somebody typed this in a terminal.
+fn typed(folder: &Folder, session: &str, text: &str) {
+    let transcript = transcript_in(&folder.0.join("claude/projects"), session).unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(transcript);
+    let line = json!({"type":"user","message":{"role":"user","content":text}});
+    writeln!(file.as_mut().unwrap(), "{line}").unwrap();
+}
+
+#[test]
+fn a_session_goes_to_a_terminal_and_comes_back() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let session = create(&hub, session_in(&folder)).unwrap();
+    let to = || {
+        let session = session.clone();
+        hub.ask(Request::ToTerminal { session })
+    };
+    let from = || {
+        let session = session.clone();
+        hub.ask(Request::FromTerminal { session })
+    };
+    assert!(to().unwrap_err().contains("no conversation"));
+    assert!(from().unwrap_err().contains("isn't open"));
+
+    let mut window = Window::on(&hub);
+    send(&hub, &session, "permission").unwrap();
+    window.until("asked", |w| !w.needs.is_empty());
+    assert!(to().unwrap_err().contains("Wait until the turn"));
+    let need = window.needs[0].id.clone();
+    let answer = Answer::Refuse;
+    let request = Request::Answer {
+        session: session.clone(),
+        need,
+        answer,
+    };
+    hub.ask(request).unwrap();
+    window.until("ready", |w| w.state == State::Idle);
+    let before = window.items.len();
+
+    let run: InTerminal = serde_json::from_str(&to().unwrap().unwrap()).unwrap();
+    assert!(run.args.ends_with(&["--resume".into(), session.clone()]));
+    window.until("left alone", |w| w.state == State::Terminal);
+    let open = folder.0.join("claude/open.json");
+    std::fs::write(&open, json!([{"sessionId":session,"pid":1}]).to_string()).unwrap();
+    typed(&folder, &session, "said in a terminal");
+    assert!(send(&hub, &session, "hi").unwrap_err().contains("terminal"));
+    assert!(from().unwrap_err().contains("still open"));
+    std::fs::write(&open, "nonsense").unwrap();
+    assert!(from().unwrap_err().contains("could not say"));
+
+    // It is still in the terminal for the next hub.
+    quit(&hub);
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    window.until("left alone", |w| w.state == State::Terminal);
+    std::fs::write(&open, "[]").unwrap();
+    let request = Request::FromTerminal {
+        session: session.clone(),
+    };
+    hub.ask(request).unwrap();
+    window.until("back", |w| w.state == State::Stopped);
+    let new: Vec<_> = window.items[before..].iter().map(|i| &i.text).collect();
+    assert_eq!(new, ["In a terminal", "said in a terminal"]);
+    send(&hub, &session, "count").unwrap();
+    window.until("answered", |w| w.state == State::Idle);
+    assert_eq!(window.items.last().unwrap().text, "You have sent 3 messages.");
     quit(&hub);
 }

@@ -7,18 +7,20 @@ use crate::log::Log;
 use crate::process::{Output, Process};
 use crate::roles::{MARK, instructions};
 use crate::store::{KINDS, Record, Report, Store, VERSION};
+use crate::terminal::is_open;
 use crate::tools::{Call, Desk, Tools, settings};
 use crate::worktree::{Worktree, make, name_for, remove_if_merged};
 use hub_core::account::{Account, api_key};
 use hub_core::claude::{claude_path, messages_given, projects_dir, transcript_in};
 use hub_core::commands::{Command, commands_of};
-use hub_core::conversation::{Item, Kind, items_of};
+use hub_core::conversation::{Item, Kind, items_of, read_transcript};
 use hub_core::plan::{Plan, Start};
 use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State, Update};
 pub use hub_core::wire::NewSession;
 use hub_core::wire::{Answer as Chosen, Outcome, Request};
 use serde_json::{Value, json};
 use std::fs::File;
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -34,6 +36,9 @@ pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// How many sessions that orchestrators have started may have a process at once.
 pub const SESSIONS: usize = 4;
+
+/// How long Claude Code gets to say what is open in terminals. A window gives up on the hub after longer than this.
+const TIME_TO_LOOK: Duration = Duration::from_secs(8);
 
 /// After this many tries a turn that never finishes is left to the person.
 const TRIES: u32 = 3;
@@ -97,6 +102,8 @@ enum Message {
     Made(String, Answer<Option<Worktree>>),
     /// Whether this session's worktree was removed.
     Removed(String, Answer<bool>),
+    /// Whether this session is still open in a terminal, for the window that wants it back.
+    Looked(String, Answer<bool>, Sender<Outcome>),
 }
 
 /// Takes updates until it says no.
@@ -233,6 +240,10 @@ struct Run {
     plain: bool,
     /// Its process was started with settings that have changed since, and that a running one can't take.
     outdated: bool,
+    /// Goes to a terminal as soon as its process has ended.
+    to_terminal: bool,
+    /// How long the transcript was when its plan began to wait for a go, if it is in a terminal.
+    gate_from: u64,
 }
 
 impl Inner {
@@ -407,6 +418,17 @@ impl Inner {
 
     fn handle(&mut self, message: Message) {
         match message {
+            Message::Ask(Request::FromTerminal { session }, reply) => {
+                if let Err(e) = self.look(&session, &reply) {
+                    let _ = reply.send(Err(e));
+                }
+            }
+            Message::Looked(id, open, reply) => {
+                let back = self
+                    .find(&id)
+                    .and_then(|at| self.take_from_terminal(at, open));
+                let _ = reply.send(back.map(|()| None));
+            }
             Message::Ask(request, reply) => {
                 let outcome = self.ask(request);
                 // Nobody may be waiting for it any more, which is fine.
@@ -510,6 +532,12 @@ impl Inner {
                 let at = self.find(&session)?;
                 self.wake(at)?;
             }
+            Request::ToTerminal { session } => {
+                let at = self.find(&session)?;
+                return self.leave_to_terminal(at).map(Some);
+            }
+            // Takes too long for this thread, so `handle` has it.
+            Request::FromTerminal { .. } => {}
             Request::Ping => {}
             Request::Quit => {
                 self.log.note("hub is ending");
@@ -722,6 +750,7 @@ impl Inner {
             in_turn: false,
             unanswered: vec![],
             resumed: 0,
+            transcript_length: 0,
         };
         let saved = self.store.save(&record);
         saved.map_err(|e| format!("The session could not be saved: {e}"))?;
@@ -817,8 +846,11 @@ impl Inner {
             true => None,
             false => Some(Plan::read(input)?),
         };
+        let heard = self.heard_in_terminal(me);
         let old = self.sessions[me].record.session.plan.as_ref();
-        let unheard = old.and_then(|p| p.gate.clone()).filter(|g| !g.heard);
+        let unheard = old.and_then(|p| p.gate.clone());
+        let unheard = unheard.filter(|g| !g.heard && !heard);
+        let first = unheard.is_none();
         let gate = new.as_mut().and_then(|p| p.gate.as_mut());
         let waits = gate.is_some();
         match (gate, unheard) {
@@ -832,6 +864,9 @@ impl Inner {
             (None, None) => {}
         }
         self.sessions[me].record.session.plan = new;
+        if first && self.sessions[me].record.session.state == State::Terminal {
+            self.sessions[me].gate_from = self.transcript_length(me);
+        }
         self.changed(me);
         Ok(if waits {
             "The person sees the plan. Deliveries can't start before their go, so end your turn. Their answer \
@@ -1014,8 +1049,114 @@ impl Inner {
         process.expect("checked above").stop(TIME_TO_END);
     }
 
-    /// Start a process. True when Claude has the conversation from before.
-    fn launch(&mut self, at: usize) -> Answer<bool> {
+    /// Say what to run in a terminal, and leave the session alone from when its process has ended.
+    fn leave_to_terminal(&mut self, at: usize) -> Answer<String> {
+        let r = &self.sessions[at];
+        match r.record.session.state {
+            State::Terminal => return Err("It is open in a terminal already.".into()),
+            State::Stopped | State::Idle if r.waiting.is_empty() && !r.git => {}
+            _ => return Err("Wait until the turn has ended, then open it in a terminal.".into()),
+        }
+        if self.quitting {
+            return Err("The hub is ending.".into());
+        }
+        if transcript_in(&self.projects(), &r.record.session.id).is_none() {
+            return Err("There is no conversation to open yet. Write something first.".into());
+        }
+        let mut run = self.with_launch(at, |l| l.in_terminal())?;
+        run.config = self.config.claude_config.clone();
+        let run = serde_json::to_string(&run).map_err(|e| e.to_string())?;
+        // Two processes must never write one conversation.
+        if self.sessions[at].process.is_some() {
+            self.sessions[at].to_terminal = true;
+            self.sleep(at, "goes to a terminal, so its process ends");
+        } else {
+            self.now_in_terminal(at);
+        }
+        Ok(run)
+    }
+
+    fn now_in_terminal(&mut self, at: usize) {
+        let length = self.transcript_length(at);
+        let r = &mut self.sessions[at];
+        (r.record.transcript_length, r.gate_from) = (length, length);
+        self.note(at, "is left to a terminal");
+        self.set_state(at, State::Terminal);
+    }
+
+    fn transcript_length(&self, at: usize) -> u64 {
+        let transcript = transcript_in(&self.projects(), &self.sessions[at].record.session.id);
+        let about = transcript.and_then(|t| t.metadata().ok());
+        about.map_or(0, |m| m.len())
+    }
+
+    /// What Claude Code has written down since the transcript had this length.
+    fn said_since(&self, at: usize, length: u64) -> Vec<Item> {
+        let transcript = transcript_in(&self.projects(), &self.sessions[at].record.session.id);
+        let new = transcript.and_then(|t| {
+            let mut file = File::open(t).ok()?;
+            file.seek(SeekFrom::Start(length)).ok()?;
+            Some(read_transcript(BufReader::new(file)))
+        });
+        new.unwrap_or_default()
+    }
+
+    /// In a terminal the hub doesn't hear the person, but the transcript tells.
+    fn heard_in_terminal(&self, at: usize) -> bool {
+        let r = &self.sessions[at];
+        r.record.session.state == State::Terminal
+            && has_the_person(&self.said_since(at, r.gate_from))
+    }
+
+    /// Find out on another thread whether a session is still open in a terminal.
+    fn look(&self, session: &str, reply: &Sender<Outcome>) -> Answer<()> {
+        let at = self.find(session)?;
+        if self.sessions[at].record.session.state != State::Terminal {
+            return Err("It isn't open in a terminal.".into());
+        }
+        let claude = self.claude()?;
+        let config = self.config.claude_config.clone();
+        let (id, queue, reply) = (session.to_string(), self.queue.clone(), reply.clone());
+        std::thread::spawn(move || {
+            let open = is_open(&claude, config.as_deref(), &id, TIME_TO_LOOK);
+            let _ = queue.send(Message::Looked(id, open, reply));
+        });
+        Ok(())
+    }
+
+    fn take_from_terminal(&mut self, at: usize, open: Answer<bool>) -> Answer<()> {
+        if self.sessions[at].record.session.state != State::Terminal {
+            return Ok(()); // asked for twice
+        }
+        if open? {
+            return Err("It is still open in the terminal. Type /exit there first.".into());
+        }
+        let new = self.said_since(at, self.sessions[at].record.transcript_length);
+        let heard = self.heard_in_terminal(at);
+        let plan = self.sessions[at].record.session.plan.as_mut();
+        if let Some(gate) = plan.and_then(|p| p.gate.as_mut()) {
+            gate.heard |= heard;
+        }
+        self.note(at, "is back from a terminal");
+        if !new.is_empty() {
+            self.add(at, vec![Item::new(Kind::Note, "", "In a terminal")]);
+            self.add(at, new);
+        }
+        self.set_state(at, State::Stopped);
+        self.pass_on_reports(at);
+        if self.sessions[at].is_done() {
+            self.tidy();
+        }
+        Ok(())
+    }
+
+    fn claude(&self) -> Answer<PathBuf> {
+        let claude = self.config.claude.clone().or_else(claude_path);
+        claude.ok_or("Claude Code was not found on PATH.".into())
+    }
+
+    /// Write the files that a session starts with, and give what it is started from.
+    fn with_launch<T>(&self, at: usize, then: impl FnOnce(Launch) -> T) -> Answer<T> {
         let r = &self.sessions[at];
         if !r.record.session.folder.is_dir() {
             return Err(format!(
@@ -1023,11 +1164,10 @@ impl Inner {
                 r.record.session.folder.display()
             ));
         }
-        let claude = self.config.claude.clone().or_else(claude_path);
-        let claude = claude.ok_or("Claude Code was not found on PATH.")?;
-        let id = r.record.session.id.clone();
+        let claude = self.claude()?;
+        let id = &r.record.session.id;
         let settings = settings(self.tools.port, &r.token);
-        let own = self.store.folder_of(&id);
+        let own = self.store.folder_of(id);
         let (role_file, mcp_file) = (own.join("role.txt"), own.join("mcp.json"));
         std::fs::write(
             &role_file,
@@ -1036,12 +1176,10 @@ impl Inner {
         .and_then(|()| std::fs::write(&mcp_file, settings.to_string()))
         .map_err(|e| format!("The session's files could not be written: {e}"))?;
 
-        let config = self.config.claude_config.as_ref();
-        let resume = transcript_in(&self.projects(), &id).is_some();
-        let mut command = Launch {
+        Ok(then(Launch {
             claude: &claude,
             session: id.parse().expect("made from a Uuid"),
-            resume,
+            resume: transcript_in(&self.projects(), id).is_some(),
             name: &r.record.session.name,
             folder: &r.record.session.folder,
             more_folders: &r.record.session.repos,
@@ -1049,9 +1187,14 @@ impl Inner {
             permission_mode: r.record.session.setup.mode.word(),
             role_file: &role_file,
             mcp_file: &mcp_file,
-        }
-        .command();
-        if let Some(c) = config {
+        }))
+    }
+
+    /// Start a process. True when Claude has the conversation from before.
+    fn launch(&mut self, at: usize) -> Answer<bool> {
+        let (mut command, resume) = self.with_launch(at, |l| (l.command(), l.resume))?;
+        let id = self.sessions[at].record.session.id.clone();
+        if let Some(c) = &self.config.claude_config {
             command.env("CLAUDE_CONFIG_DIR", c);
         }
 
@@ -1085,6 +1228,7 @@ impl Inner {
         // Something was said to it while it was ending.
         let more = !r.waiting.is_empty();
         r.record.session.state = if more { State::Queued } else { State::Stopped };
+        let to_terminal = std::mem::take(&mut r.to_terminal) && !more;
         self.changed(at);
         // The rest of `why` is the error output, which may quote the conversation.
         let how = why.lines().next().unwrap_or("");
@@ -1097,6 +1241,9 @@ impl Inner {
             self.save(at);
             self.add(at, vec![Item::new(Kind::Error, "Claude stopped", why)]);
             self.tell_parent(at, "stopped unexpectedly");
+        }
+        if to_terminal && !self.quitting {
+            self.now_in_terminal(at);
         }
         if self.sessions[at].is_done() && !self.quitting {
             self.tidy();
@@ -1544,6 +1691,8 @@ impl Run {
             git: false,
             plain: false,
             outdated: false,
+            to_terminal: false,
+            gate_from: 0,
         }
     }
 
@@ -1615,6 +1764,10 @@ impl Run {
     fn say(&self, text: &str) {
         self.write(&json!({"type":"user","message":{"role":"user","content":text}}));
     }
+}
+
+fn has_the_person(items: &[Item]) -> bool {
+    items.iter().any(|i| i.kind == Kind::User)
 }
 
 /// Microseconds since 1970.

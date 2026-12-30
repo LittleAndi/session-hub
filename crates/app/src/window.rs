@@ -7,6 +7,7 @@ use crate::needs::{Ask as Asked, Questions, asked_by};
 use crate::rows::Conversation;
 use crate::{App, Light, NeedView, SessionRow, Setup as SetupView, link, needs, words};
 use hub::client::Event;
+use hub::terminal::InTerminal;
 use hub_core::account::{Account, Window as Period};
 use hub_core::conversation::{Item, Kind};
 use hub_core::session::{Mode, Role, Session, Setup, State, Update};
@@ -49,6 +50,8 @@ pub struct Window {
     /// When a request last took another's place on the screen.
     needs_moved: Option<Instant>,
     menu: Menu,
+    /// A session that goes to a terminal when its process has ended, and what to run there.
+    to_open: Option<(String, InTerminal)>,
 }
 
 struct Entry {
@@ -79,6 +82,7 @@ impl Window {
             needs,
             needs_moved: None,
             menu: Menu::default(),
+            to_open: None,
         };
         WINDOW.set(Some(window));
         app.on_choose(|id| with(|w| w.choose(&id)));
@@ -99,6 +103,8 @@ impl Window {
         });
         app.on_written(|_| with(Window::show_menu));
         app.on_interrupt(|| with(Window::interrupt));
+        app.on_to_terminal(|| with(Window::open_in_terminal));
+        app.on_from_terminal(|| with(Window::take_back));
         app.on_allow(|id| with(|w| w.answer(&id, |_| Some(Answer::Allow))));
         app.on_refuse(|id| with(|w| w.answer(&id, |_| Some(Answer::Refuse))));
         app.on_submit(|id| with(|w| w.submit(&id)));
@@ -184,6 +190,7 @@ impl Window {
                 if self.selected == id {
                     self.show_session();
                 }
+                self.open_terminal();
             }
             Update::Items { id, items } => {
                 let Some(at) = self.find(&id) else { return };
@@ -280,6 +287,7 @@ impl Window {
         app.set_about(about(s).into());
         app.set_busy(matches!(s.state, State::Working | State::Waiting));
         app.set_in_terminal(s.state == State::Terminal);
+        app.set_can_open(matches!(s.state, State::Idle | State::Stopped));
         app.set_runs_with(runs_with(s).into());
         app.set_orchestrator(s.role == Role::Orchestrator);
         app.set_put_away(s.put_away);
@@ -619,6 +627,46 @@ impl Window {
     fn interrupt(&mut self) {
         let session = self.selected.clone();
         self.request(Request::Interrupt { session }, Window::done);
+    }
+
+    /// Once the session's process has ended, the conversation opens in a terminal.
+    fn open_in_terminal(&mut self) {
+        let session = self.selected.clone();
+        let id = session.clone();
+        self.request(Request::ToTerminal { session }, move |w, outcome| {
+            let run = outcome.as_ref().ok().and_then(|run| run.as_deref());
+            let run = run.and_then(|run| serde_json::from_str(run).ok());
+            if let Some(run) = run {
+                w.app.unwrap().set_settings_open(false);
+                w.to_open = Some((id, run));
+                w.open_terminal();
+            }
+            w.done(outcome);
+        });
+    }
+
+    /// The hub's answer and the session's new state can come in any order.
+    fn open_terminal(&mut self) {
+        let Some((id, _)) = &self.to_open else {
+            return;
+        };
+        let state = self.find(id).map(|at| self.entries[at].session.state);
+        match state {
+            Some(State::Idle | State::Stopped) => return,
+            Some(State::Terminal) => {}
+            // Something was said to it meanwhile.
+            _ => self.to_open = None,
+        }
+        if let Some((_, run)) = self.to_open.take()
+            && let Err(e) = run.open()
+        {
+            self.done(Err(format!("The terminal did not open: {e}")));
+        }
+    }
+
+    fn take_back(&mut self) {
+        let session = self.selected.clone();
+        self.request(Request::FromTerminal { session }, Window::done);
     }
 
     /// For requests with nothing to say when they go well.

@@ -1,4 +1,5 @@
 //! The command line for one Claude Code session that the hub talks to over stdin and stdout.
+use crate::terminal::InTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use uuid::Uuid;
@@ -31,38 +32,64 @@ pub struct Launch<'a> {
 impl Launch<'_> {
     pub fn command(&self) -> Command {
         let mut c = Command::new(self.claude);
-        if !self.more_folders.is_empty() {
-            // It takes everything up to the next flag.
-            c.arg("--add-dir").args(self.more_folders);
-        }
+        self.add_folders(&mut c);
         c.args(["-p", "--verbose", "--include-partial-messages"])
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
             // Permission requests and questions come to the hub as messages.
             .args(["--permission-prompt-tool", "stdio"])
-            .args(["--permission-mode", self.permission_mode])
+            .args(["--name", self.name]);
+        self.add_common(&mut c);
+        c.arg(if self.resume {
+            "--resume"
+        } else {
+            "--session-id"
+        })
+        .arg(self.session.to_string())
+        .current_dir(self.folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        without_key(&mut c);
+        hide_console(&mut c);
+        c
+    }
+
+    /// The same conversation, role and tools, for a person at a terminal.
+    pub fn in_terminal(&self) -> InTerminal {
+        let mut c = Command::new(self.claude);
+        self.add_folders(&mut c);
+        self.add_common(&mut c);
+        c.arg("--resume").arg(self.session.to_string());
+        InTerminal {
+            program: self.claude.into(),
+            args: c.get_args().map(|a| a.to_string_lossy().into()).collect(),
+            folder: self.folder.into(),
+            config: None,
+        }
+    }
+
+    fn add_folders(&self, c: &mut Command) {
+        if !self.more_folders.is_empty() {
+            // It takes everything up to the next flag.
+            c.arg("--add-dir").args(self.more_folders);
+        }
+    }
+
+    fn add_common(&self, c: &mut Command) {
+        c.args(["--permission-mode", self.permission_mode])
             .args(["--model", self.model])
-            .args(["--name", self.name])
             .args(["--allowedTools", "mcp__hub"])
             .arg("--append-system-prompt-file")
             .arg(self.role_file)
             .arg("--mcp-config")
-            .arg(self.mcp_file)
-            .arg(if self.resume {
-                "--resume"
-            } else {
-                "--session-id"
-            })
-            .arg(self.session.to_string())
-            .current_dir(self.folder)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for k in REMOVED {
-            c.env_remove(k);
-        }
-        hide_console(&mut c);
-        c
+            .arg(self.mcp_file);
+    }
+}
+
+pub fn without_key(c: &mut Command) {
+    for k in REMOVED {
+        c.env_remove(k);
     }
 }
 
@@ -79,7 +106,7 @@ pub fn hide_console(c: &mut Command) {
 mod tests {
     use super::*;
 
-    fn command(resume: bool) -> Command {
+    fn launch(resume: bool) -> Launch<'static> {
         Launch {
             claude: Path::new("claude"),
             session: Uuid::nil(),
@@ -92,7 +119,10 @@ mod tests {
             role_file: Path::new("role.txt"),
             mcp_file: Path::new("mcp.json"),
         }
-        .command()
+    }
+
+    fn command(resume: bool) -> Command {
+        launch(resume).command()
     }
 
     #[test]
@@ -114,5 +144,23 @@ mod tests {
         let id = Uuid::nil().to_string();
         assert_eq!(last_two(command(false)), ["--session-id", &id]);
         assert_eq!(last_two(command(true)), ["--resume", &id]);
+    }
+
+    #[test]
+    fn in_a_terminal_it_is_for_a_person() {
+        let folders = ["other".into()];
+        let it = Launch {
+            more_folders: &folders,
+            ..launch(true)
+        }
+        .in_terminal();
+        let id = Uuid::nil().to_string();
+        assert_eq!(it.args[..3], ["--add-dir", "other", "--permission-mode"]);
+        assert_eq!(it.args[it.args.len() - 2..], ["--resume", &id]);
+        assert!(
+            !it.args
+                .iter()
+                .any(|a| a == "-p" || a.contains("stream-json"))
+        );
     }
 }
