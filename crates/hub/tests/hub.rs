@@ -2107,6 +2107,43 @@ fn an_item_waits_until_the_ones_before_it_are_merged() {
 }
 
 #[test]
+fn an_item_can_start_when_nobody_can_ask_about_the_pull_request() {
+    let folder = Folder::new();
+    let ask_pull = |_: &str| Err("not signed in".into());
+    let hub = Hub::start(Config {
+        ask_pull,
+        ..config(&folder)
+    })
+    .unwrap();
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let said = |w: &Window, text: &str| w.items.iter().filter(|i| i.text.contains(text)).count();
+    let plan = json!({"items":[{"repo":"shop","id":"1","title":"T","start":"now"},
+        {"repo":"shop","id":"2","title":"T","start":"later","after":["1"]}]});
+    send(&hub, &id, &call("plan", plan)).unwrap();
+    window.until("saved", |w| {
+        w.state == State::Idle && said(w, "The plan is saved") > 0
+    });
+    let report = json!({"kind":"DONE","summary":"s","details":"https://github.com/a/b/pull/7"});
+    send(&hub, &id, &start("1", "delivery", &call("report", report))).unwrap();
+    // The stand-in may repeat what it was told, so only the message itself counts.
+    let told = |w: &Window| {
+        let ready = |i: &&Item| i.kind == Kind::Report && i.text.contains("waited for: shop#2");
+        w.items.iter().filter(ready).count()
+    };
+    window.until("told", |w| w.state == State::Idle && told(w) > 0);
+    // Not again each time that it fails.
+    hub.ask(Request::Look).unwrap();
+    let new = json!({"name":"2","role":"delivery","brief":"hello"});
+    send(&hub, &id, &call("start_session", new)).unwrap();
+    window.until("started", |w| {
+        w.state == State::Idle && said(w, "Started 2") > 0
+    });
+    assert_eq!(told(&window), 1);
+    quit(&hub);
+}
+
+#[test]
 fn an_orchestrator_cannot_approve_its_own_plan() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
