@@ -1941,6 +1941,86 @@ fn a_plan_finds_the_work_that_was_started_without_it() {
 }
 
 #[test]
+fn an_item_waits_until_the_ones_before_it_are_merged() {
+    static SERVER: Mutex<PullState> = Mutex::new(PullState::Open);
+    let folder = Folder::new();
+    let ask_pull = |_: &str| Ok(*SERVER.lock().unwrap());
+    let hub = Hub::start(Config {
+        ask_pull,
+        ..config(&folder)
+    })
+    .unwrap();
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let mut ask = |tool: &str, input: serde_json::Value, answer: &str| {
+        send(&hub, &id, &call(tool, input)).unwrap();
+        window.until(answer, |w| {
+            w.state == State::Idle && w.items.iter().any(|i| i.text.contains(answer))
+        });
+    };
+    let item = |id: &str, after: &[&str]| json!({"repo":"shop","id":id,"title":"T","start":"now","after":after});
+    let plan =
+        json!({"items":[item("1", &[]), item("2", &["1"]), item("3", &["2"]), item("4", &["1"])]});
+    let new = |name: &str, brief: &str| json!({"name":name,"role":"delivery","brief":brief});
+    ask("plan", plan.clone(), "The plan is saved");
+    ask(
+        "start_session",
+        new("2", "hello"),
+        "shop#1, which no delivery works on",
+    );
+
+    // Done, but its pull request is still open.
+    let report = |kind: &str| {
+        let details = "https://github.com/a/b/pull/7";
+        call(
+            "report",
+            json!({"kind":kind,"summary":"s","details":details}),
+        )
+    };
+    let seen = updates(&hub);
+    ask("start_session", new("1", &report("DONE")), "Started 1");
+    until_session(&seen, "1", |s| {
+        s.pull
+            .as_ref()
+            .is_some_and(|p| p.state == Some(PullState::Open))
+    });
+    ask("start_session", new("2-b", "hello"), "isn't merged");
+    ask(
+        "start_session",
+        new("1-again", "hello"),
+        "Session 1 already works on shop#1",
+    );
+
+    // The person doesn't want to wait with one of them, and the orchestrator can't lose that.
+    let early = |item: &str| {
+        hub.ask(Request::Early {
+            session: id.clone(),
+            item: item.into(),
+        })
+    };
+    assert!(early("shop#1").is_err());
+    early("shop#4").unwrap();
+    ask("plan", plan, "Start shop#4 now (T)");
+    ask("start_session", new("4", "hello"), "Started 4");
+
+    *SERVER.lock().unwrap() = PullState::Merged;
+    hub.ask(Request::Look).unwrap();
+    ask(
+        "list_sessions",
+        json!({}),
+        "This was the last that these items in your plan waited for: shop#2",
+    );
+    ask("start_session", new("2", "hello"), "Started 2");
+    ask(
+        "start_session",
+        new("3", "hello"),
+        "session 2 hasn't finished",
+    );
+    ask("start_session", new("1-more", "hello"), "Started 1-more");
+    quit(&hub);
+}
+
+#[test]
 fn an_orchestrator_cannot_approve_its_own_plan() {
     let folder = Folder::new();
     let hub = hub_in(&folder);

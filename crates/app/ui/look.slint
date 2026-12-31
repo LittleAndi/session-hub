@@ -71,6 +71,7 @@ export component Button inherits Rectangle {
     in property <bool> chosen;
     in property <bool> enabled: true;
     callback clicked();
+    out property <bool> noticed: touch.has-hover || focus.has-focus;
     min-width: label.preferred-width + 30px;
     preferred-width: self.min-width;
     height: 37px;
