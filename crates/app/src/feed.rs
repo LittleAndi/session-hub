@@ -173,6 +173,43 @@ impl Feed {
         (first..=last).filter(|i| is_step(&self.items[*i]))
     }
 
+    /// When the last of these steps was over, or began if it isn't.
+    pub fn end_of(&self, first: usize, last: usize) -> u64 {
+        let ends = self
+            .steps(first, last)
+            .map(|i| self.items[self.output_of(i)].at);
+        ends.max().unwrap_or(0)
+    }
+
+    /// When what begins in this row was said or done, or 0 for a row that goes on with something.
+    pub fn time_of(&self, row: usize) -> u64 {
+        let begins = match &self.rows[row].part {
+            // The person's words are over it, and have the time.
+            Part::Fold(_) if row > 0 && self.rows[row - 1] == self.words_of(row) => false,
+            Part::Answer { first, .. } => *first,
+            Part::Person | Part::Note | Part::Steps(_) | Part::Fold(_) => true,
+            Part::Letter { .. } | Part::Call { .. } | Part::Output { .. } => false,
+        };
+        let item = self.items.get(self.rows[row].item);
+        item.filter(|_| begins).map_or(0, |i| i.at)
+    }
+
+    fn words_of(&self, row: usize) -> Row {
+        Row {
+            item: self.rows[row].item,
+            part: Part::Person,
+        }
+    }
+
+    /// The time of what comes before this row. It is the same whether folds are open or closed.
+    pub fn time_before(&self, row: usize) -> u64 {
+        let before = (0..row).rev().filter(|r| !self.is_in_steps(*r));
+        before
+            .map(|r| self.time_of(r))
+            .find(|t| *t > 0)
+            .unwrap_or(0)
+    }
+
     /// Open or close what is in this row, or show all of a long text.
     pub fn toggle(&mut self, row: usize) {
         match self.rows.get_mut(row).map(|r| &mut r.part) {
@@ -290,7 +327,12 @@ impl Feed {
 
         let new = &self.rows[start..];
         let both = old.len().min(new.len());
-        for i in (0..both).filter(|i| old[*i] != new[*i]) {
+        // Text that has been finished looks the same, but only now has a time.
+        let is_dated = |r: &Row| {
+            matches!(r.part, Part::Answer { first: true, .. })
+                && self.items.get(r.item).is_some_and(|i| i.at > 0)
+        };
+        for i in (0..both).filter(|i| old[*i] != new[*i] || is_dated(&new[*i])) {
             self.changes.push(Change::Changed(start + i));
         }
         if new.len() > both {
@@ -597,6 +639,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn times() {
+        let at = |at, i| Item { at, ..i };
+        let mut f = Followed::with(vec![
+            at(10, Item::new(Kind::User, "", "Go")),
+            at(20, tied(Kind::Tool, "Bash", "a", "1")),
+            at(90, tied(Kind::Result, "", "ok", "1")),
+            at(95, tied(Kind::Tool, "Bash", "b", "2")),
+        ]);
+        assert_eq!(f.feed.time_of(1), 20);
+        assert_eq!(f.feed.end_of(1, 3), 95);
+        f.then(|f| f.write("Done"));
+        assert_eq!(f.feed.time_of(2), 0);
+        // It looks the same, but the time is new.
+        let changes = f.then(|f| f.add(vec![at(99, Item::new(Kind::Assistant, "", "Done"))]));
+        assert!(changes.contains(&Change::Changed(2)), "{changes:?}");
+        assert_eq!((f.feed.time_of(2), f.feed.time_before(2)), (99, 20));
+        // Opened steps don't count, or the day would come and go with them.
+        f.then(|f| f.toggle(1));
+        assert_eq!((f.feed.time_of(4), f.feed.time_before(4)), (99, 20));
+    }
+
     fn tied(kind: Kind, title: &str, text: &str, id: &str) -> Item {
         Item {
             tool_id: id.into(),
@@ -660,7 +724,7 @@ mod tests {
         let own = "[hub] Message from the orchestrator o:\n\nNow";
         let part = format!("{}\n\nb", passed::PART);
         let whole =
-            |after: &str| Item::new(Kind::Report, "", passed::wrap("a\n\nb", "o", 0, after));
+            |after: &str| Item::new(Kind::Report, "", passed::wrap("a\n\nb", "o", 0, 0, after));
         let mut f = Followed::with(vec![whole(&format!("{part}\n\n{own}")), whole(&part)]);
         let fold = Part::Fold(Fold::default());
         assert_eq!(f.parts(), [&Part::Person, &fold, &Part::Person]);

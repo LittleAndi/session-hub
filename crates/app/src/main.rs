@@ -6,8 +6,11 @@
 //! - `session-hub --samples [name]` shows made-up conversations, for working on the window. `layout/orchestrator` and
 //!   the other names in `docs/design/layout-b` show the same as the mockup there. With a file name after it, the window
 //!   is saved there as a picture instead. `tools/look.mjs` compares them.
+mod clock;
 mod color;
 mod feed;
+#[cfg(windows)]
+mod icon;
 mod kept;
 mod link;
 mod markdown;
@@ -17,6 +20,7 @@ mod picture;
 mod plan;
 mod rows;
 mod samples;
+mod steps;
 mod window;
 mod words;
 
@@ -98,6 +102,8 @@ fn new_app() -> Result<App, slint::PlatformError> {
     }
     app.set_version(env!("CARGO_PKG_VERSION").into());
     app.set_claude_missing(claude_path().is_none());
+    #[cfg(windows)]
+    later(|_| icon::set());
     Ok(app)
 }
 
