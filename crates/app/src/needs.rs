@@ -4,6 +4,7 @@ use crate::{Choice, Line, NeedView, Question, clock, words};
 use hub_core::conversation::describe_tool;
 use hub_core::plan::{Gate, Item, Plan, Start};
 use hub_core::pull::Pull;
+use hub_core::question::Question as Asked;
 use hub_core::session::{Need, Reported, Session, State};
 use hub_core::wire::Answer;
 use serde_json::Value;
@@ -19,6 +20,8 @@ pub type Questions = Rc<VecModel<Question>>;
 #[derive(Clone, Copy)]
 pub enum Ask<'a> {
     Need(&'a Need),
+    /// The orchestrator goes on meanwhile.
+    Question(&'a Asked),
     Go(&'a Plan, &'a Gate),
     Review(&'a Reported, Option<&'a Pull>),
 }
@@ -38,6 +41,9 @@ pub fn asked_by(session: &Session) -> Vec<Ask<'_>> {
             all.push(Ask::Go(plan, gate));
         }
     }
+    if !session.put_away {
+        all.extend(session.questions.iter().map(Ask::Question));
+    }
     let review = session.review();
     all.extend(review.map(|r| Ask::Review(r, session.pull.as_ref())));
     all.sort_by_key(Ask::since);
@@ -48,6 +54,7 @@ impl Ask<'_> {
     pub fn since(&self) -> u64 {
         match self {
             Ask::Need(n) => n.asked,
+            Ask::Question(q) => q.since,
             Ask::Go(_, gate) => gate.since,
             Ask::Review(r, _) => r.at * 1_000_000,
         }
@@ -57,6 +64,7 @@ impl Ask<'_> {
     pub fn id(&self, session: &Session) -> String {
         match self {
             Ask::Need(n) => n.id.clone(),
+            Ask::Question(q) => q.id.clone(),
             Ask::Go(plan, gate) => {
                 let mut hash = DefaultHasher::new();
                 format!("{:?}{:?}", plan.items, gate.questions).hash(&mut hash);
@@ -69,6 +77,7 @@ impl Ask<'_> {
     pub fn questions(&self) -> Questions {
         match self {
             Ask::Need(need) => questions(need),
+            Ask::Question(q) => Rc::new([with_choices(q)].into_iter().collect()),
             Ask::Review(..) => Questions::default(),
             Ask::Go(_, gate) => {
                 let one = |q: &String| Question {
@@ -96,6 +105,8 @@ impl Ask<'_> {
         };
         match self {
             Ask::Need(need) => view_of_need(need, view),
+            // It says it all.
+            Ask::Question(_) => view,
             Ask::Go(plan, _) => NeedView {
                 title: "Start this plan?".into(),
                 about: plan.title.as_str().into(),
@@ -176,12 +187,30 @@ fn questions(need: &Need) -> Questions {
                 .map(|o| Choice {
                     label: s(o, "label"),
                     about: s(o, "description"),
-                    picked: false,
+                    ..Default::default()
                 }),
         ),
         other: Default::default(),
     };
     Rc::new(all.map(one).collect())
+}
+
+fn with_choices(q: &Asked) -> Question {
+    let one = |(at, c): (usize, &hub_core::question::Choice)| Choice {
+        label: c.label.as_str().into(),
+        about: c.leads_to.as_str().into(),
+        advice: match at + 1 == q.recommend {
+            true if q.why.is_empty() => "Recommended".into(),
+            true => format!("Recommended: {}", q.why).into(),
+            false => Default::default(),
+        },
+        picked: false,
+    };
+    Question {
+        text: q.text.as_str().into(),
+        options: model(q.choices.iter().enumerate().map(one)),
+        ..Default::default()
+    }
 }
 
 /// The person picked an option, or took it back.
@@ -377,6 +406,7 @@ mod tests {
             .find(|s| s.session.plan.as_ref().is_some_and(|p| p.gate.is_some()))
             .unwrap()
             .session;
+        session.questions.clear();
         let waits = |s: &Session| asked_by(s).len() == 1;
         assert!(waits(&session));
         let id = |s: &Session| asked_by(s)[0].id(s);
@@ -392,6 +422,21 @@ mod tests {
         assert!(waits(&session));
         session.put_away = true;
         assert!(!waits(&session));
+    }
+
+    #[test]
+    fn a_question_says_what_is_recommended() {
+        let input = json!({"name":"n","question":"Now?","recommend":2,"why":"It is safer",
+            "choices":[{"label":"Now"},{"label":"Later","leads_to":"A week"}]});
+        let asked = hub_core::question::change(&[], &input, "id".into(), 7).unwrap();
+        let ask = Ask::Question(&asked[0]);
+        let q = ask.questions();
+        let choice = |n| q.row_data(0).unwrap().options.row_data(n).unwrap();
+        assert_eq!(choice(0).advice, "");
+        assert_eq!(choice(1).advice, "Recommended: It is safer");
+        pick(&q, 0, 1);
+        let is = Answer::Choose([("Now?".into(), "Later".into())].into());
+        assert_eq!(answer(&q), Some(is));
     }
 
     #[test]

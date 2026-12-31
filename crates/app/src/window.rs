@@ -1152,7 +1152,10 @@ impl Window {
         if !self.is_settled() {
             return;
         }
-        let asks = |e: &&Entry| e.session.needs.iter().any(|n| n.id == need);
+        let asks = |e: &&Entry| {
+            let questions = &e.session.questions;
+            e.session.needs.iter().any(|n| n.id == need) || questions.iter().any(|q| q.id == need)
+        };
         let Some(entry) = self.entries.iter().find(asks) else {
             return;
         };
@@ -1754,6 +1757,12 @@ fn waits_for_go(e: &Entry) -> bool {
     all.iter().any(|a| matches!(a, Asked::Go(..)))
 }
 
+/// It has a question that doesn't stop it.
+fn asks_meanwhile(e: &Entry) -> bool {
+    let all = asked_by(&e.session);
+    all.iter().any(|a| matches!(a, Asked::Question(_)))
+}
+
 /// Its pull request is merged, also if it hasn't heard of that itself.
 fn is_merged(e: &Entry) -> bool {
     let kind = e.session.reported.as_ref().map(|r| r.kind.as_str());
@@ -1767,7 +1776,11 @@ fn is_done(e: &Entry) -> bool {
 }
 
 fn light(e: &Entry) -> Light {
-    if waits_for_go(e) || e.session.review().is_some() || e.session.can_start_afresh() {
+    if waits_for_go(e)
+        || asks_meanwhile(e)
+        || e.session.review().is_some()
+        || e.session.can_start_afresh()
+    {
         return Light::Waiting;
     }
     match e.session.state {
@@ -1854,6 +1867,9 @@ fn is_resting(e: &Entry) -> bool {
 fn state_in_words(e: &Entry) -> String {
     if e.session.needs.is_empty() && waits_for_go(e) {
         return "Plan waits for your go".into();
+    }
+    if e.session.needs.is_empty() && asks_meanwhile(e) {
+        return "Asks you".into();
     }
     if e.session.can_start_afresh() {
         return "Ready to start afresh".into();
@@ -2108,8 +2124,8 @@ mod tests {
         let ids = |all: &[Entry]| -> Vec<_> { waiting(all).iter().map(|(s, a)| a.id(s)).collect() };
         let now = ids(&all);
         assert!(now[0].starts_with("review 91-many-articles"));
-        assert_eq!(now[1..4], ["p1", "q1", "p2"]);
-        assert!(now[4].starts_with("go stock-service"));
+        assert_eq!(now[1..5], ["p1", "q1", "p2", "old-endpoint"]);
+        assert!(now[5].starts_with("go stock-service"));
         let away = all.iter_mut().find(|e| e.session.name == "stock-service");
         away.unwrap().session.put_away = true;
         assert_eq!(ids(&all), ["p1", "q1", "p2"]);

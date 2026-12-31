@@ -8,6 +8,7 @@ use hub_core::conversation::{CUT_OFF, Item, Kind, describe_tool};
 use hub_core::notes::{About, Note};
 use hub_core::plan::{Gate, Plan};
 use hub_core::pull::{Pull, PullState};
+use hub_core::question::{self, Question};
 use hub_core::search::{self, Hit};
 use hub_core::session::{Earlier, Mode, Need, Reported, Role, Session, Setup, State};
 use hub_core::steps::{Progress, Step};
@@ -93,6 +94,7 @@ pub fn samples() -> Vec<Sample> {
             stock_service(),
         )
         .planning(plan())
+        .asking(old_endpoint())
         .writing(REVIEW),
         sample(
             "88-retry-queue",
@@ -482,6 +484,7 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
         notes: vec![],
         fresh: false,
         earlier: vec![],
+        questions: vec![],
         put_away: false,
         needs: vec![],
     };
@@ -563,6 +566,10 @@ impl Sample {
         ];
         self
     }
+    fn asking(mut self, question: Question) -> Self {
+        self.session.questions.push(question);
+        self
+    }
     fn planning(mut self, plan: Plan) -> Self {
         self.session.plan = Some(plan);
         self
@@ -636,6 +643,31 @@ fn called(tool: &str, input: Value, title: &str, output: &str) -> [Item; 2] {
         tie(Item::new(Kind::Tool, tool, text)),
         tie(Item::new(Kind::Result, title, output)),
     ]
+}
+
+fn old_endpoint() -> Question {
+    let choice = |label: &str, leads_to: &str| question::Choice {
+        label: label.into(),
+        leads_to: leads_to.into(),
+    };
+    Question {
+        id: "old-endpoint".into(),
+        name: "old-endpoint".into(),
+        text: "When can the old endpoint for one article go away?".into(),
+        choices: vec![
+            choice(
+                "With this release",
+                "The till app has to be updated the same day.",
+            ),
+            choice(
+                "After the summer",
+                "Both have to be kept working until then.",
+            ),
+        ],
+        recommend: 2,
+        why: "The till app is only updated twice a year.".into(),
+        since: waited(20),
+    }
 }
 
 fn question() -> Need {

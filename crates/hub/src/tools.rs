@@ -226,6 +226,21 @@ fn tools_for(role: Role) -> Value {
                 "clear":{"type":"boolean","description":"Remove the plan"}})
         ),
         tool(
+            "ask",
+            "Put a question to the person where they see everything that needs them. You don't wait for the answer, \
+             which arrives as a message from them. Ask again with the same name to change the question, and use \
+             withdraw when it no longer matters.",
+            &["question", "choices", "recommend", "why", "withdraw"],
+            json!({"name":text("A short name for the question, such as shipping"),
+                "question":text("What they have to decide, in a sentence that can be understood without the conversation"),
+                "choices":{"type":"array","items":{"type":"object","required":["label","leads_to"],"properties":{
+                    "label":text("A few words"),"leads_to":text("One sentence on what it leads to")}},
+                    "description":"Two to four, each with a label of a few words and one sentence on what it leads to"},
+                "recommend":{"type":"integer","description":"The number of the choice that you recommend, from 1"},
+                "why":text("Why you recommend it, in one sentence"),
+                "withdraw":{"type":"boolean","description":"Take the question away"}})
+        ),
+        tool(
             "remember",
             "Change your notes, which you keep when the conversation is shortened or started afresh. The person can \
              read and change them too. The answer is the notes as they are now.",

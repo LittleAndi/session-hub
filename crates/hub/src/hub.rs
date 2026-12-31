@@ -22,6 +22,7 @@ use hub_core::passed;
 use hub_core::pictures;
 use hub_core::plan::{self, Plan, Start};
 use hub_core::pull::{self, Pull, PullState};
+use hub_core::question::{self, Question};
 use hub_core::search::{Most, before_compact, search};
 use hub_core::session::{self, Earlier, Mode, Need, Reported, Role, Session, Setup, State, Update};
 use hub_core::settings::Settings;
@@ -1079,6 +1080,7 @@ impl Inner {
                 notes: vec![],
                 fresh: false,
                 earlier: vec![],
+                questions: vec![],
                 put_away: false,
                 needs: vec![],
             },
@@ -1257,6 +1259,48 @@ impl Inner {
         self.send_answers(at, Kind::User, Said { text, pictures }, asked)?;
         if let Some(plan) = &mut self.sessions[at].record.session.plan {
             plan.gate = None;
+        }
+        self.changed(at);
+        Ok(())
+    }
+
+    /// The person answers what an orchestrator asked with its tool.
+    fn answer_question(
+        &mut self,
+        at: usize,
+        asked: &Question,
+        answer: &Chosen,
+        pictures: Vec<String>,
+    ) -> Answer<()> {
+        // The go for a plan is something else.
+        let heard = |i: &mut Self| {
+            let plan = i.sessions[at].record.session.plan.as_mut();
+            plan.and_then(|p| p.gate.as_mut()).map(|g| g.heard)
+        };
+        let before = heard(self);
+        match answer {
+            Chosen::Choose(all) => {
+                let answer = all.get(&asked.text).map_or("", |a| a.trim());
+                if answer.is_empty() && pictures.is_empty() {
+                    return Err("The answer doesn't fit what was asked.".into());
+                }
+                let text = format!("{}\n{answer}", asked.text);
+                let questions = vec![asked.text.clone()];
+                self.send_answers(at, Kind::User, Said { text, pictures }, questions)?;
+            }
+            Chosen::Refuse => {
+                let text = format!(
+                    "{MARK} The person chose not to answer your question {}. Go on without it, or ask in another way.",
+                    asked.name
+                );
+                self.send(at, Kind::Report, text)?;
+            }
+            Chosen::Allow => return Err("The answer doesn't fit what was asked.".into()),
+        }
+        let session = &mut self.sessions[at].record.session;
+        session.questions.retain(|q| q.id != asked.id);
+        if let Some(gate) = session.plan.as_mut().and_then(|p| p.gate.as_mut()) {
+            gate.heard = before.unwrap_or(gate.heard);
         }
         self.changed(at);
         Ok(())
@@ -1944,6 +1988,10 @@ impl Inner {
         answer: &Chosen,
         pictures: Vec<String>,
     ) -> Answer<()> {
+        let asked = &self.sessions[at].record.session.questions;
+        if let Some(asked) = asked.iter().find(|q| q.id == need).cloned() {
+            return self.answer_question(at, &asked, answer, pictures);
+        }
         let r = &mut self.sessions[at];
         let needs = &mut r.record.session.needs;
         let place = needs.iter().position(|n| n.id == need);
@@ -2058,6 +2106,20 @@ impl Inner {
                 let all = as_text(&session.notes);
                 self.changed(me);
                 Ok(format!("Your notes are now:\n{all}"))
+            }
+            (Role::Orchestrator, "ask") => {
+                let session = &mut self.sessions[me].record.session;
+                let id = Uuid::new_v4().to_string();
+                session.questions = question::change(&session.questions, &call.input, id, now())?;
+                self.changed(me);
+                Ok(match call.input["withdraw"] == true {
+                    true => "The person no longer sees the question.",
+                    false => {
+                        "The person sees the question. Their answer arrives as a message, so go on with what doesn't \
+                         depend on it."
+                    }
+                }
+                .into())
             }
             (Role::Orchestrator, "search") => self.search(me, &call.input),
             (Role::Orchestrator, "plan") => self.set_plan(me, &call.input),
@@ -2327,7 +2389,13 @@ impl Inner {
             })
             .collect();
         // The plan too, since the orchestrator may have forgotten it in a long conversation.
-        let all = json!({"sessions":list,"plan":self.sessions[me].record.session.plan});
+        let mine = &self.sessions[me].record.session;
+        let asked: Vec<_> = mine
+            .questions
+            .iter()
+            .map(|q| json!({"name":q.name,"question":q.text}))
+            .collect();
+        let all = json!({"sessions":list,"plan":mine.plan,"questions_to_the_person":asked});
         serde_json::to_string_pretty(&all).unwrap_or_default()
     }
 
