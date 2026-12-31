@@ -9,6 +9,7 @@ use hub_core::claude::transcript_in;
 use hub_core::conversation::{Item, Kind};
 use hub_core::notes::{About, Note};
 use hub_core::pull::PullState;
+use hub_core::search::Found;
 use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 use hub_core::settings::{ForNew, Settings};
 use hub_core::wire::{Answer, NewSession, Request};
@@ -29,7 +30,26 @@ fn create(hub: &Hub, new: NewSession) -> Result<String, String> {
 
 fn send(hub: &Hub, session: &str, text: &str) -> Result<(), String> {
     let (session, text) = (session.into(), text.into());
-    hub.ask(Request::Send { session, text }).map(drop)
+    let pictures = vec![];
+    let request = Request::Send {
+        session,
+        text,
+        pictures,
+    };
+    hub.ask(request).map(drop)
+}
+
+/// The picture is a file with these bytes, where the window would have put it.
+fn show(hub: &Hub, folder: &Folder, session: &str, text: &str, picture: &str) {
+    let there = folder.0.join("data").join("pictures");
+    std::fs::create_dir_all(&there).unwrap();
+    std::fs::write(there.join("0a.png"), picture).unwrap();
+    let request = Request::Send {
+        session: session.into(),
+        text: text.into(),
+        pictures: vec!["0a.png".into()],
+    };
+    hub.ask(request).unwrap();
 }
 
 fn stop(hub: &Hub, session: &str) {
@@ -710,6 +730,66 @@ fn a_review_waits_for_the_person_until_the_pull_request_is_merged() {
 }
 
 #[test]
+fn pictures_reach_claude_and_go_along_when_passed_on() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let mut driver = Window::on_only(&hub, "driver");
+    send(&hub, &id, &start("driver", "exploration", "hello")).unwrap();
+    driver.until("idle", |w| w.state == State::Idle);
+    let driver = session(&hub, "driver").id;
+    show(&hub, &folder, &id, "", "one");
+    window.until_said("You said: , and showed b25l");
+    show(&hub, &folder, &id, "This is wrong", "two");
+    window.until_said("You said: This is wrong, and showed dHdv");
+    let mine = window.items.iter().rfind(|i| i.kind == Kind::User);
+    assert_eq!(mine.unwrap().pictures, ["0a.png"]);
+
+    let mut new = Window::on_only(&hub, "new");
+    let brief = json!({"name":"new","role":"exploration","brief":"Look","quote":"This is wrong"});
+    by_itself(&hub, &driver, &call("start_session", brief));
+    let is_shown = |i: &Item| i.text.ends_with("Look, and showed dHdv");
+    new.until("shown", |w| w.items.iter().any(is_shown));
+    assert_eq!(new.items[0].pictures, ["0a.png"]);
+    let told = |i: &Item| {
+        i.text
+            .contains("Started new, with a picture from the person.")
+    };
+    window.until("told", |w| w.items.iter().any(told));
+
+    // The names lead nowhere else.
+    for name in ["../hub.lock", "0b.png"] {
+        let request = Request::Send {
+            session: id.clone(),
+            text: "look".into(),
+            pictures: vec![name.into()],
+        };
+        assert!(hub.ask(request).is_err(), "{name}");
+    }
+    quit(&hub);
+}
+
+#[test]
+fn a_picture_that_claude_never_got_is_sent_after_a_restart() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    let id = create(&hub, session_in(&folder)).unwrap();
+    send(&hub, &id, "permission").unwrap();
+    window.until("asked", |w| w.needs.len() == 1);
+    show(&hub, &folder, &id, "and this", "one");
+    quit(&hub);
+
+    let hub = hub_in(&folder);
+    let mut window = Window::on(&hub);
+    window.until_said("You said: and this, and showed b25l");
+    let mine = window.items.iter().filter(|i| i.text == "and this");
+    assert_eq!(mine.map(|i| i.pictures.len()).collect::<Vec<_>>(), [1]);
+    quit(&hub);
+}
+
+#[test]
 fn an_orchestrator_hears_when_a_session_says_nothing() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
@@ -1386,6 +1466,22 @@ fn an_orchestrator_starts_afresh_with_its_notes() {
     let said: Vec<Item> = serde_json::from_str(&earlier(1).unwrap().unwrap()).unwrap();
     assert_eq!(said.len(), before);
     assert!(earlier(2).is_err());
+
+    // Both can search it. What Claude still has in front of it is left out.
+    let find = |words: &str| {
+        let (session, words) = (id.clone(), words.into());
+        let found = hub.ask(Request::Search { session, words });
+        serde_json::from_str::<Found>(&found.unwrap().unwrap()).unwrap()
+    };
+    let found = find("afresh NOTES");
+    assert!(found.all >= 2 && found.hits.iter().all(|h| h.which == 1));
+    assert_eq!(find("count").all, 0);
+    send(&hub, &id, &call("search", json!({"words":"afresh notes"}))).unwrap();
+    window.until("found", |w| w.last().text.contains("the newest first"));
+    assert!(window.last().text.contains("It approves nothing."));
+    window.until("ready", |w| w.state == State::Idle);
+    send(&hub, &id, &call("search", json!({"words":"count"}))).unwrap();
+    window.until("not found", |w| w.last().text.contains("Nothing has all"));
     quit(&hub);
 }
 

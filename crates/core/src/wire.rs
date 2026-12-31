@@ -38,7 +38,13 @@ pub enum Request {
     /// The reply has the new session's id.
     Create(NewSession),
     /// The reply means that the hub has the text, and shows it in the conversation.
-    Send { session: String, text: String },
+    Send {
+        session: String,
+        text: String,
+        /// Names of files in the folder for pictures, where the window has put them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<String>,
+    },
     /// Answer something in a session's `needs`.
     Answer {
         session: String,
@@ -72,6 +78,8 @@ pub enum Request {
     Afresh { session: String, go: bool },
     /// The reply is what was said in an earlier conversation, as JSON. Not `n`, which is the request's own number.
     Earlier { session: String, which: u32 },
+    /// Search an orchestrator's earlier conversations. The reply is what was `Found`, as JSON.
+    Search { session: String, words: String },
     /// End an orchestrator with its sessions and set it aside, or take it back.
     #[serde(rename = "put away")]
     PutAway { session: String, away: bool },
@@ -144,6 +152,7 @@ mod tests {
             Request::Send {
                 session: "s".into(),
                 text: "två\nrader".into(),
+                pictures: vec!["0a.png".into()],
             },
             Request::Answer {
                 session: "s".into(),
@@ -153,6 +162,10 @@ mod tests {
             Request::Earlier {
                 session: "s".into(),
                 which: 1,
+            },
+            Request::Search {
+                session: "s".into(),
+                words: "två ord".into(),
             },
             Request::Create(NewSession {
                 name: "n".into(),

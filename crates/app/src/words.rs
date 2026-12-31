@@ -1,4 +1,5 @@
 //! Tool calls and messages between sessions, said in a few words for the line they fold to.
+use hub_core::conversation::CUT_OFF;
 use hub_core::passed;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -49,7 +50,7 @@ pub fn of_steps<'a>(steps: impl Iterator<Item = (&'a str, &'a str)>) -> String {
         match name {
             "Read" => drop(read.insert(text)),
             "Edit" | "Write" | "NotebookEdit" => drop(changed.insert(text.lines().next())),
-            "Glob" | "Grep" | "WebSearch" => searched += 1,
+            "Glob" | "Grep" | "WebSearch" | "mcp__hub__search" => searched += 1,
             "Bash" | "PowerShell" => ran += 1,
             "Agent" | "Task" => agents += 1,
             "Skill" => skills.push(of_call(name, text)),
@@ -95,6 +96,7 @@ pub fn of_running(name: &str, text: &str) -> String {
         "Read" => format!("Reading {file}"),
         "Edit" | "Write" => format!("Changing {file}"),
         "Glob" | "Grep" => "Searching".into(),
+        "mcp__hub__search" => "Searching what was said before".into(),
         "WebSearch" => "Searching the web".into(),
         "WebFetch" => "Reading a web page".into(),
         "Bash" | "PowerShell" => "Running a command".into(),
@@ -137,6 +139,7 @@ fn of_hub_call(tool: &str, input: &Value) -> String {
         "plan" => "Updated its plan".into(),
         "steps" => "Updated its steps".into(),
         "remember" => "Updated its notes".into(),
+        "search" => format!("Searched what was said before: {}", s("words")),
         "read_session" => format!("Read what {} has done", s("name")),
         "list_sessions" => "Looked at its sessions".into(),
         "report" => {
@@ -231,6 +234,14 @@ pub fn of_passed(after: &str) -> String {
     match part.map(|p| first_line(p.trim_start())) {
         Some(quote) => format!("Passed on by the orchestrator, about \"{quote}\""),
         None => "Passed on by the orchestrator".into(),
+    }
+}
+
+/// What a note says to the person.
+pub fn of_note(text: &str) -> &str {
+    match text {
+        CUT_OFF => "The app was restarted, and the session continued",
+        _ => text,
     }
 }
 

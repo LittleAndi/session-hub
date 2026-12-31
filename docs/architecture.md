@@ -46,7 +46,11 @@ An orchestrator also keeps short notes in its record, through a tool: what was d
 
 `/clear` is the hub's own, and never reaches Claude Code. The orchestrator first goes through its notes, and the person sees them and says go. Then the process ends, and the next message starts a new conversation with a new id, so the id of a conversation is kept apart from the id of the session, which its folder and its sessions go by. What was said moves to `earlier-<n>.jsonl` and can be read in the window. The plan and the sessions stay. Another session has no notes, and starts over from its brief.
 
+An orchestrator can search what it no longer has in front of it, through a tool: its earlier conversations, and the current one up to where it was last compacted. Its sessions' reports are part of those. The person can search the earlier ones in the window. There is no index: the files are read at each search.
+
 Every session can keep a short list of its own steps in its record, also through a tool. It writes the whole list each time. Claude Code's own task tools aren't used: on newer models they are off unless `CLAUDE_CODE_ENABLE_TODO_TOOLS` or `--allowedTools` turns them on, and then they are hidden until the model searches for them.
+
+Pictures that the person pastes are files in the folder `pictures`, written by the window: the picture as it was, and a small copy that is all the window draws. Messages, records and drafts only have their names, so a message that an orchestrator passes on takes its pictures along. The hub reads a file when it gives the message to Claude, and keeps no picture in memory. Nothing removes a picture that was sent, since the conversation shows it.
 
 `hub.log` names sessions by the start of their id. Their names are the person's words, and error output may quote the conversation.
 
@@ -65,6 +69,7 @@ These cost time to find. Keep them in mind when writing the real version.
 - An interrupt during a permission request withdraws it with `control_cancel_request`. The turn then ends as `error_during_execution`, with a diagnostic for its error text that isn't meant for people.
 - The answer to `initialize` lists the commands and skills that work with `-p`, before any message and without using tokens. They differ between folders, so the hub keeps them per session.
 - A message that comes during a turn reaches Claude with the next tool result, in the same turn. Only one that comes after the last tool call gets a turn of its own.
+- A message's `content` can be a list with pictures in base64 and a text. Claude Code looks for a command in the last one, so the text comes last. It makes large pictures smaller by itself (2000 pixels in 2.1.358), and writes the list to the transcript as it is.
 - A compact, by itself or by command, is a `compact_boundary` line, in the stream and in the transcript. The session keeps its id. `/clear` gives it a new one, after a `conversation_reset` line.
 - `initialize` can ask for hooks, which then arrive as `hook_callback` control requests. `PreCompact` and `SessionStart` with the source `compact` work so. `SessionStart` when the process starts doesn't. What the latter answers as `additionalContext` becomes part of the system prompt.
 - A timer that goes off begins a turn after a `command_lifecycle` line with a `wakeup_source`. What the timer tools returned, such as when it goes off, is in `tool_use_result` of the line with the result.
@@ -97,6 +102,7 @@ These cost time to find. Keep them in mind when writing the real version.
 - A text's smallest width is its longest word. Set `min-width: 0px`, or a long path pushes the row out of view instead of being broken.
 - A layout with `x` or `width` set no longer gives its parent a height. The window's own layout is set so on purpose: otherwise nothing in it may depend on the window's height.
 - `Path` draws nothing with the software renderer without the feature `software-renderer-path`.
+- Color emojis work with the software renderer, from fonts with bitmaps or with color layers of the first kind (COLR version 0). Fonts are asked in this order: the text's own, the one for emojis, then the ones for the script. Segoe UI Symbol has emojis in black and white, so `main.rs` puts it among the last. Windows has no flags, and shows the country's letters.
 - `StyledText` has no line height, so long answers have tighter lines than in the chosen layout.
 
 ## What the conversation shows
