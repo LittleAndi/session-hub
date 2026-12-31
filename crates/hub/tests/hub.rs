@@ -1540,7 +1540,19 @@ fn a_plan_waits_for_the_persons_go() {
     );
     ask("start_session", delivery("shop#12"), "Started shop-12");
     assert_eq!(session(&hub, "shop-12").item.as_deref(), Some("shop#12"));
-    ask("plan", json!({"clear":true}), "The plan is saved");
+    // It stays in view as it ended, and nothing more is started from it.
+    ask("plan", json!({"clear":true}), "The plan is over");
+    let plan = session(&hub, "Beställningar").plan.unwrap();
+    assert!(plan.over && plan.gate.is_none() && plan.items.len() > 1);
+    let more = json!({"name":"12-more","role":"delivery","brief":"hello"});
+    ask("start_session", more, "Started 12-more");
+    assert_eq!(session(&hub, "12-more").item, None);
+    ask("start_session", delivery("stock#12"), "You have no plan");
+    // Of the next one nothing was started, so nothing is kept.
+    let next = json!({"items":[{"repo":"shop","id":"next","title":"Next","start":"later"}]});
+    ask("plan", next, "The plan is saved");
+    assert!(!session(&hub, "Beställningar").plan.unwrap().over);
+    ask("plan", json!({"clear":true}), "The plan is removed");
     assert_eq!(session(&hub, "Beställningar").plan, None);
     quit(&hub);
 }

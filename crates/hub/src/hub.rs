@@ -882,6 +882,24 @@ impl Inner {
             }
             (None, None) => {}
         }
+        if new.is_none() {
+            // What was done under it is still worth seeing. Without that there is nothing to keep.
+            let old = self.sessions[me].record.session.plan.clone();
+            let begun = |p: &Plan| p.items.iter().any(|i| self.is_taken(me, &i.key()));
+            if let Some(old) = old.filter(begun) {
+                self.sessions[me].record.session.plan = Some(Plan {
+                    gate: None,
+                    over: true,
+                    ..old
+                });
+                self.changed(me);
+                return Ok(
+                    "The plan is over. The person sees how it went until you show a new one."
+                        .into(),
+                );
+            }
+        }
+        let gone = new.is_none();
         self.sessions[me].record.session.plan = new;
         if first && self.sessions[me].record.session.state == State::Terminal {
             self.sessions[me].gate_from = self.transcript_length(me);
@@ -891,6 +909,8 @@ impl Inner {
         Ok(if waits {
             "The person sees the plan. Deliveries can't start before their go, so end your turn. Their answer \
              arrives as a message."
+        } else if gone {
+            "The plan is removed."
         } else {
             "The plan is saved."
         }
@@ -906,7 +926,8 @@ impl Inner {
 
     /// A delivery may have been started before the plan, or without saying which item it is for. Its name can tell.
     fn follow_plan(&mut self, me: usize) {
-        let Some(plan) = self.sessions[me].record.session.plan.clone() else {
+        let plan = self.sessions[me].record.session.plan.clone();
+        let Some(plan) = plan.filter(|p| !p.over) else {
             return;
         };
         let id = self.sessions[me].record.session.id.clone();
@@ -1558,11 +1579,12 @@ impl Inner {
         }
         let mine = self.sessions[me].record.session.clone();
         let said = Some(arg("item")).filter(|i| !i.is_empty());
-        let named = mine.plan.as_ref().and_then(|p| p.named(name));
+        let plan = mine.plan.as_ref().filter(|p| !p.over);
+        let named = plan.and_then(|p| p.named(name));
         let named = named.map(|i| i.key()).filter(|_| role == Role::Delivery);
         let named = named.filter(|key| !self.is_taken(me, key));
         let item = said.or(named.as_deref());
-        if let Some(plan) = &mine.plan {
+        if let Some(plan) = plan {
             if plan.gate.is_some() && role == Role::Delivery {
                 return Err(
                     "The plan waits for the person's go. No delivery can start before that.".into(),

@@ -56,6 +56,12 @@ pub fn rows(plan: &Plan, worker: impl Fn(&str) -> Option<Worker>) -> Vec<Row> {
                 ..row
             };
         }
+        if plan.over && i.start != Start::Skip {
+            return Row {
+                about: "Not done".into(),
+                ..row
+            };
+        }
         let left: Vec<_> = i
             .after
             .iter()
@@ -252,6 +258,14 @@ mod tests {
         let rows = rows(&going, done);
         assert_eq!(rows[0].session, "s1");
         assert_eq!(tally(&rows), "1 of 4 done");
+        let over = Plan {
+            over: true,
+            ..going
+        };
+        assert_eq!(
+            about(&over, done),
+            ["Done: ok", "Not done", "Not done", "Not done", "Not ours"]
+        );
     }
 
     #[test]
