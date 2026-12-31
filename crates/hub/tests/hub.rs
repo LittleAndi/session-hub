@@ -634,6 +634,26 @@ fn an_orchestrator_passes_on_what_the_person_wrote() {
         let refused = |i: &&Item| i.text.starts_with(refused);
         w.items.iter().filter(refused).count() == 2
     });
+
+    // Nor are the person's words the orchestrator's.
+    let more = "Föreslå också hur originalet kan ändras";
+    send(&hub, &id, more).unwrap();
+    let text = format!("Addition from the person: \"{more}\"");
+    let copied = [
+        call("message_session", json!({"name":"old","text":text})),
+        call(
+            "start_session",
+            json!({"name":"third","role":"exploration","brief":text}),
+        ),
+    ];
+    for one in &copied {
+        by_itself(&hub, &driver, one);
+    }
+    window.until("told to quote", |w| {
+        let told = |i: &&Item| i.text.starts_with("The hub said: Nothing was sent, since");
+        w.items.iter().filter(told).count() == 2
+    });
+    assert!(!old.items.iter().any(|i| i.text.contains(more)));
     quit(&hub);
 }
 
