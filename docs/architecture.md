@@ -16,6 +16,10 @@ window (Slint)  <-- local socket -->  hub  <-- stdin/stdout, stream-json -->  cl
 
 **The tools** are how sessions reach each other. An orchestrator can start a session with a brief, read it and message it. A session can report back. The hub knows who is calling from a token of the session's own. A report is saved before it is passed on, so one that can't be delivered waits for the orchestrator's next message.
 
+An orchestrator can pass on what the person wrote. It quotes a part, and the hub looks for the quote among the person's own messages to that orchestrator. Without a match nothing is sent. With one, the hub copies the whole message unchanged, between two lines that only the hub writes (`passed.rs` in core): `[hub]` is taken out of everything that sessions write to each other. So a quote is the only way for the person's approval to reach a session through an orchestrator.
+
+An orchestrator also hears when one of its sessions ends its turn without having reported on what it was given, once for each thing it was given. A session with a command running in the background or a timer is still at work and isn't counted. What the person writes directly to a session wakes nobody. It comes with the session's next report, and is in the list until then.
+
 Both processes are the same program, so there is one file to build and install. Windows can't replace a program that is running, so `update.cmd` runs a copy of what was built.
 
 ## Inside the hub
@@ -54,6 +58,7 @@ These cost time to find. Keep them in mind when writing the real version.
 - A refused API request ends the turn with `subtype: "success"` and `is_error: true`. Only `is_error` tells.
 - An interrupt during a permission request withdraws it with `control_cancel_request`. The turn then ends as `error_during_execution`, with a diagnostic for its error text that isn't meant for people.
 - The answer to `initialize` lists the commands and skills that work with `-p`, before any message and without using tokens. They differ between folders, so the hub keeps them per session.
+- A message that comes during a turn reaches Claude with the next tool result, in the same turn. Only one that comes after the last tool call gets a turn of its own.
 - `set_model` and `set_permission_mode` control requests change a running session.
 - `get_usage` with `skip_behaviors` tells how much of the plan is used. Without it, Claude Code reads through a week of conversations first.
 - `apiKeySource` in a turn's first line says if a session runs on a key. `rate_limit_event` says if it runs beyond the plan.

@@ -27,6 +27,15 @@ pub struct Record {
     pub worktree: Option<Worktree>,
     #[serde(default)]
     pub brief: String,
+    /// The person's words that came with the brief, as the hub passed them on.
+    #[serde(default)]
+    pub passed: String,
+    /// The orchestrator has given it something and hasn't heard what came of it.
+    #[serde(default)]
+    pub owes: bool,
+    /// What the person has written to it directly and the orchestrator hasn't been told.
+    #[serde(default)]
+    pub direct: Vec<String>,
     #[serde(default)]
     pub reports: Vec<Report>,
     /// A turn is under way. The next hub goes on with it if this one ends first.
@@ -213,6 +222,9 @@ mod tests {
             },
             worktree: None,
             brief: "Do it\nwell".into(),
+            passed: String::new(),
+            owes: false,
+            direct: vec![],
             reports: vec![Report {
                 kind: "DONE".into(),
                 summary: "It is done".into(),
