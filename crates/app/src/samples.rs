@@ -6,6 +6,7 @@ use hub_core::commands::Command;
 use hub_core::conversation::{CUT_OFF, Item, Kind, describe_tool};
 use hub_core::notes::{About, Note};
 use hub_core::plan::{Gate, Plan};
+use hub_core::search::{self, Hit};
 use hub_core::session::{Earlier, Mode, Need, Reported, Role, Session, Setup, State};
 use hub_core::steps::{Progress, Step};
 use serde_json::{Value, json};
@@ -532,6 +533,37 @@ impl Sample {
     fn needing(mut self, needs: Vec<Need>) -> Self {
         self.session.needs = needs;
         self
+    }
+}
+
+/// What a search of the earlier conversations came to.
+pub fn found() -> search::Found {
+    let hit = |which, kind, day, text: &str| Hit {
+        which,
+        item: 0,
+        kind,
+        at: chrono::Local
+            .with_ymd_and_hms(2026, 12, day, 10, 5, 0)
+            .earliest()
+            .map_or(0, |t| t.timestamp().unsigned_abs()),
+        text: text.into(),
+    };
+    search::Found {
+        hits: vec![
+            hit(
+                2,
+                Kind::Assistant,
+                23,
+                "The board counts a run without an end time as alive for three days. After that it is shown as gone.",
+            ),
+            hit(
+                1,
+                Kind::User,
+                16,
+                "Some runs never get an end time, since the build server kills them.",
+            ),
+        ],
+        all: 2,
     }
 }
 
