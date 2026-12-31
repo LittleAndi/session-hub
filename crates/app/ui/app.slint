@@ -1,5 +1,5 @@
 import { Look, Button, Field } from "look.slint";
-import { Conversation, RowView, RowKind, Tone, Cell, TableRow, Line } from "conversation.slint";
+import { Conversation, RowView, RowKind, Tone, Cell, TableRow, Line, Went } from "conversation.slint";
 import { NeedCard, NeedsPage, NeedView, Question, Choice } from "needs.slint";
 import { NewOrchestrator, Settings, Setup } from "setup.slint";
 import { PlanPanel, PlanRow, RailPart } from "plan.slint";
@@ -77,6 +77,7 @@ export component App inherits Window {
     in property <[RowView]> rows;
     callback toggle(int);
     callback link(string);
+    callback go-to(string);
     callback text-to-copy(int, bool) -> string;
     public function show-end() { conversation.show-end(); }
     public function grew() { conversation.grew(); }
@@ -306,6 +307,7 @@ export component App inherits Window {
                                 when-empty: "Nothing here yet.";
                                 toggle(i) => { root.toggle(i); }
                                 link(url) => { root.link(url); }
+                                go-to(name) => { root.go-to(name); }
                                 text-to-copy(i, whole) => { root.text-to-copy(i, whole) }
                             }
                             if root.need.id != "": HorizontalLayout {

@@ -14,12 +14,14 @@ export enum Tone {
 export struct Cell { text: styled-text, share: float }
 export struct TableRow { header: bool, cells: [Cell] }
 export struct Line { text: string, sign: int }
+// Where the person's message was passed on: what to say, and the session's name.
+export struct Went { text: string, to: string }
 export struct RowView {
     kind: RowKind,
     tone: Tone,
     styled: styled-text,
     text: string,
-    // A list item's bullet or number, a code block's language, or how a fold went.
+    // A list item's bullet or number, a code block's language, how a fold went, or how the person's words came here.
     marker: string,
     indent: int,
     level: int,
@@ -40,6 +42,7 @@ export struct RowView {
     // An open fold and what is in it are drawn in one box, which may go on in the next row.
     boxed: bool,
     goes-on: bool,
+    went: [Went],
     // What to press to see all of a long text, or less of it again.
     more: string,
     // When it was said or done, for a row that something begins in, and the same with the day and the seconds.
@@ -244,11 +247,12 @@ component Block inherits Rectangle {
     // The same, and room for the day.
     property <length> above: root.first-above + (r.day != "" ? 34px : 0px);
     // How far down the first line of text is, to put what is beside it on the same line.
-    property <length> line-at: r.kind == RowKind.heading ? 14px : root.head ? 15.5px : root.fold ? 5px : r.kind == RowKind.person ? 19px : r.kind == RowKind.note ? 3px : 7px;
+    property <length> line-at: r.kind == RowKind.heading ? 14px : root.head ? 15.5px : root.fold ? 5px : r.kind == RowKind.person ? (r.marker != "" ? 41px : 19px) : r.kind == RowKind.note ? 3px : 7px;
     // The text's width. To its right is room for buttons.
     in property <length> column;
     callback toggle();
     callback link(string);
+    callback go-to(string);
     // The whole answer or message, or only this block.
     callback copy(whole: bool);
     property <bool> box: r.kind == RowKind.code || r.kind == RowKind.change;
@@ -279,6 +283,16 @@ component Block inherits Rectangle {
         padding-bottom: root.fold ? (r.goes-on ? 0px : r.inside ? 14px : 8px) : r.boxed ? (r.goes-on ? 5px : 21px) : r.kind == RowKind.person ? 8px : r.kind == RowKind.heading ? 4px : r.marker != "" && !root.box ? 5px : 10px;
 
         if r.kind == RowKind.end: Rectangle { height: 12px; }
+        if r.kind == RowKind.person && r.marker != "": HorizontalLayout {
+            padding-bottom: 5px;
+            Text {
+                text: r.marker;
+                color: Look.dim;
+                font-size: Look.small;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
         if r.kind == RowKind.person: Rectangle {
             height: bubble-text.preferred-height + 23px;
             Rectangle {
@@ -292,6 +306,19 @@ component Block inherits Rectangle {
                     width: parent.width - 30.8px;
                     text: r.styled;
                 }
+            }
+        }
+        for w in r.went: HorizontalLayout {
+            alignment: end;
+            padding-top: 4px;
+            Text {
+                text: w.text;
+                color: went-touch.has-hover ? Look.text : Look.accent;
+                font-size: Look.small;
+                accessible-role: button;
+                accessible-label: w.text;
+                accessible-action-default => { root.go-to(w.to); }
+                went-touch := TouchArea { mouse-cursor: pointer; clicked => { root.go-to(w.to); } }
             }
         }
         if r.kind == RowKind.note: Text {
@@ -383,6 +410,8 @@ export component Conversation inherits Rectangle {
     in property <string> when-empty;
     callback toggle(int);
     callback link(string);
+    // Show one of the orchestrator's sessions, by name.
+    callback go-to(string);
     // The full text of a row, or of the whole answer it begins.
     callback text-to-copy(int, whole: bool) -> string;
 
@@ -418,6 +447,7 @@ export component Conversation inherits Rectangle {
             column: min(Look.column, list.visible-width - Look.margin - 86px);
             toggle => { root.toggle(i); settle.running = true; }
             link(url) => { root.link(url); }
+            go-to(name) => { root.go-to(name); }
             copy(whole) => {
                 clipboard.text = root.text-to-copy(i, whole);
                 clipboard.select-all();

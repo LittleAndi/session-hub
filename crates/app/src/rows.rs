@@ -2,8 +2,9 @@
 use crate::color::colored;
 use crate::feed::{Answered, Change, Feed, Fold, Part, Row, Steps};
 use crate::markdown::Block;
-use crate::{Cell, Line, RowKind, RowView, TableRow, Tone, clock, words};
+use crate::{Cell, Line, RowKind, RowView, TableRow, Tone, Went, clock, words};
 use hub_core::conversation::{Item, Kind};
+use hub_core::passed;
 use slint::{Model, ModelNotify, ModelRc, ModelTracker, StyledText, VecModel};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -127,10 +128,7 @@ fn of_kind(kind: RowKind) -> RowView {
 fn view(feed: &Feed, r: &Row) -> RowView {
     let text = feed.text(r.item);
     match &r.part {
-        Part::Person => RowView {
-            styled: StyledText::from_plain_text(&shortened(text)),
-            ..of_kind(RowKind::Person)
-        },
+        Part::Person => person_view(feed, r.item, text),
         Part::Note => RowView {
             text: text.into(),
             ..of_kind(RowKind::Note)
@@ -148,6 +146,23 @@ fn view(feed: &Feed, r: &Row) -> RowView {
         Part::Fold(f) => fold_view(feed, r.item, f),
         Part::Call { all } => call_view(feed.item(r.item).map_or("", |i| &i.title), text, *all),
         Part::Output { all } => output_view(feed, r.item, *all),
+    }
+}
+
+fn person_view(feed: &Feed, item: usize, text: &str) -> RowView {
+    let passed = passed::unwrap(text);
+    let calls = feed.passed_on(item).iter().filter_map(|c| feed.item(*c));
+    let went = calls.map(|c| words::of_passing(&c.title, &c.text));
+    RowView {
+        styled: StyledText::from_plain_text(&shortened(passed.map_or(text, |(words, _)| words))),
+        marker: passed
+            .map_or(String::new(), |(_, after)| words::of_passed(after))
+            .into(),
+        went: model(went.map(|(text, to)| Went {
+            text: text.into(),
+            to: to.into(),
+        })),
+        ..of_kind(RowKind::Person)
     }
 }
 

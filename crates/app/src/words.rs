@@ -1,4 +1,5 @@
 //! Tool calls and messages between sessions, said in a few words for the line they fold to.
+use hub_core::passed;
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -126,6 +127,9 @@ fn of_hub_call(tool: &str, input: &Value) -> String {
         }
         "start_session" if s("role") == "delivery" => format!("Started the delivery {}", s("name")),
         "start_session" => format!("Started the session {}", s("name")),
+        "message_session" if s("text").is_empty() => {
+            format!("Passed on your words to {}", s("name"))
+        }
         "message_session" => format!("Wrote to {}: {}", s("name"), first_line(s("text"))),
         "plan" if input["clear"] == true => "Cleared its plan".into(),
         "plan" => "Updated its plan".into(),
@@ -195,8 +199,41 @@ pub fn hub_letter(name: &str, text: &str) -> Option<String> {
     Some(input[key].as_str().unwrap_or("").into())
 }
 
+/// What a call to the hub quotes from the person.
+pub fn quote_of(name: &str, text: &str) -> Option<String> {
+    matches!(
+        name,
+        "mcp__hub__start_session" | "mcp__hub__message_session"
+    )
+    .then_some(())?;
+    let input: Value = serde_json::from_str(text).ok()?;
+    let quote = input["quote"].as_str()?.trim();
+    (!quote.is_empty()).then(|| quote.into())
+}
+
+/// Where a call took the person's words: what to say about it, and the session's name.
+pub fn of_passing(name: &str, text: &str) -> (String, String) {
+    let input: Value = serde_json::from_str(text).unwrap_or_default();
+    let to = input["name"].as_str().unwrap_or("");
+    let what = match name {
+        "mcp__hub__start_session" => "Started",
+        _ => "Passed on to",
+    };
+    (format!("{what} {to}"), to.into())
+}
+
+/// Over the person's words in a session that got them through its orchestrator.
+pub fn of_passed(after: &str) -> String {
+    let part = after.strip_prefix(passed::PART);
+    match part.map(|p| first_line(p.trim_start())) {
+        Some(quote) => format!("Passed on by the orchestrator, about \"{quote}\""),
+        None => "Passed on by the orchestrator".into(),
+    }
+}
+
 /// The hub's envelope around a message between sessions, as a heading and the message itself.
 pub fn of_letter(text: &str) -> (String, &str) {
+    let text = passed::unwrap(text).map_or(text, |(_, after)| own_part(after));
     let (head, body) = text.split_once("\n\n").unwrap_or((text, ""));
     let head = head.trim_start_matches("[hub] ");
     if let Some(report) = head.strip_prefix("Automated report from session ") {
@@ -214,6 +251,21 @@ pub fn of_letter(text: &str) -> (String, &str) {
         return (first_line(head).into(), body);
     }
     (format!("{head}: {}", first_line(body)), body)
+}
+
+/// What the orchestrator wrote itself, after the person's words and which part of them it means.
+fn own_part(after: &str) -> &str {
+    if !after.starts_with(passed::PART) {
+        return after;
+    }
+    // Quotes have no marks of the hub in them, so the next one begins what the orchestrator wrote.
+    let own = after[1..].find(passed::MARK);
+    own.map_or("", |at| &after[1 + at..])
+}
+
+/// Whether an orchestrator added anything of its own.
+pub fn has_own_part(text: &str) -> bool {
+    passed::unwrap(text).is_none_or(|(_, after)| !own_part(after).is_empty())
 }
 
 /// The first line with something in it. The window cuts it where the room ends.

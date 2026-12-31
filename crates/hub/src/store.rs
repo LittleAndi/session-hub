@@ -3,7 +3,7 @@
 //! A session that can't be read is left alone and doesn't take the others with it.
 use crate::worktree::Worktree;
 use hub_core::commands::Command;
-use hub_core::conversation::Item;
+use hub_core::conversation::{Item, Kind, is_claude_codes};
 use hub_core::session::Session;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -175,19 +175,19 @@ fn read(path: &Path, id: &str) -> Result<Record, String> {
     fits.then_some(record).ok_or("its id is wrong".into())
 }
 
-/// Lines that can't be read are skipped.
+/// Lines that can't be read are skipped, and what an earlier hub took for the person's.
 fn read_items(from: File) -> Vec<Item> {
     BufReader::new(from)
         .split(b'\n')
         .map_while(Result::ok)
         .filter_map(|l| serde_json::from_slice(&l).ok())
+        .filter(|i: &Item| i.kind != Kind::User || !is_claude_codes(&i.text))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hub_core::conversation::Kind;
     use hub_core::session::{Mode, Role, Setup, State};
     use uuid::Uuid;
 
@@ -256,6 +256,19 @@ mod tests {
         let items = vec![said("one\ntwo"), said("three"), said("four")];
         assert_eq!(found, [(first, items), (second, vec![])]);
         assert!(problems.is_empty());
+        std::fs::remove_dir_all(s.0).unwrap();
+    }
+
+    #[test]
+    fn leaves_out_what_claude_code_said_in_the_persons_place() {
+        let s = store();
+        let r = record(1);
+        let id = &r.session.id;
+        s.save(&r).unwrap();
+        let note = "[Image: original 2735x880, displayed at 2576x829. Multiply coordinates by 1.06 to map to original image.]";
+        let you = |t: &str| Item::new(Kind::User, "", t);
+        s.append(id, &[you(note), you("go"), said(note)]).unwrap();
+        assert_eq!(s.load().0[0].1, [you("go"), said(note)]);
         std::fs::remove_dir_all(s.0).unwrap();
     }
 

@@ -3,6 +3,7 @@
 use crate::markdown::{Block, blocks};
 use crate::words;
 use hub_core::conversation::{Item, Kind};
+use hub_core::passed;
 use std::collections::HashMap;
 
 #[derive(Debug, PartialEq, Clone)]
@@ -13,7 +14,7 @@ pub struct Row {
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Part {
-    /// What the person wrote.
+    /// What the person wrote, here or to the orchestrator that passed it on.
     Person,
     Note,
     /// One block of an answer.
@@ -84,6 +85,8 @@ pub struct Feed {
     /// Calls without a result yet, as places in `items`.
     waiting: Vec<usize>,
     went: HashMap<usize, Went>,
+    /// Which sessions the person's messages have been passed on to, by the calls that did it.
+    passed_on: HashMap<usize, Vec<usize>>,
     /// The first item of the run of steps at the end, as long as nothing else has come after it.
     steps: Option<usize>,
     working: bool,
@@ -142,6 +145,24 @@ impl Feed {
         self.went.get(&call).copied().unwrap_or_default()
     }
 
+    /// The calls that passed on this message of the person's.
+    pub fn passed_on(&self, item: usize) -> &[usize] {
+        self.passed_on.get(&item).map_or(&[], Vec::as_slice)
+    }
+
+    /// Tie a call that quoted the person to the message it quoted, which is the newest one that has the quote.
+    fn note_passed_on(&mut self, call: usize) {
+        let i = &self.items[call];
+        let Some(quote) = words::quote_of(&i.title, &i.text) else {
+            return;
+        };
+        let quoted = |i: &Item| i.kind == Kind::User && passed::has(&i.text, &quote);
+        if let Some(from) = self.items[..call].iter().rposition(quoted) {
+            self.passed_on.entry(from).or_default().push(call);
+            self.changes.push(Change::Changed(self.row_of(from)));
+        }
+    }
+
     pub fn has_failed(&self, call: usize) -> bool {
         let result = self.went(call).result;
         result.is_some_and(|r| self.items[r].title == "failed")
@@ -163,12 +184,21 @@ impl Feed {
     /// When what begins in this row was said or done, or 0 for a row that goes on with something.
     pub fn time_of(&self, row: usize) -> u64 {
         let begins = match &self.rows[row].part {
+            // The person's words are over it, and have the time.
+            Part::Fold(_) if row > 0 && self.rows[row - 1] == self.words_of(row) => false,
             Part::Answer { first, .. } => *first,
             Part::Person | Part::Note | Part::Steps(_) | Part::Fold(_) => true,
             Part::Letter { .. } | Part::Call { .. } | Part::Output { .. } => false,
         };
         let item = self.items.get(self.rows[row].item);
         item.filter(|_| begins).map_or(0, |i| i.at)
+    }
+
+    fn words_of(&self, row: usize) -> Row {
+        Row {
+            item: self.rows[row].item,
+            part: Part::Person,
+        }
     }
 
     /// The time of what comes before this row. It is the same whether folds are open or closed.
@@ -258,6 +288,7 @@ impl Feed {
                 lines.join("\n")
             }
             Part::Output { .. } => self.text(self.output_of(r.item)).into(),
+            Part::Person => passed::unwrap(text).map_or(text, |(words, _)| words).into(),
             _ => text.into(),
         }
     }
@@ -350,6 +381,13 @@ impl Feed {
             }
             Kind::User | Kind::Report => {
                 self.steps = None;
+                if passed::unwrap(&i.text).is_some() {
+                    self.rows.push(row(Part::Person));
+                }
+                if !words::has_own_part(&i.text) {
+                    self.items.push(i);
+                    return;
+                }
                 self.rows.push(row(Part::Fold(Fold::default())));
             }
             Kind::Error => {
@@ -392,6 +430,9 @@ impl Feed {
         };
         let call = self.waiting.remove(at);
         self.went.entry(call).or_default().result = Some(result);
+        if !self.has_failed(call) {
+            self.note_passed_on(call);
+        }
         if let Some(row) = self.fold_of(call)
             && matches!(self.rows[row].part, Part::Fold(Fold { open: 1.. }))
         {
@@ -653,6 +694,48 @@ mod tests {
         assert_eq!(f.parts()[3], &Part::Output { all: true });
         f.then(|f| f.toggle(1));
         assert_eq!(f.feed.rows().len(), 3);
+    }
+
+    #[test]
+    fn a_message_tells_where_it_was_passed_on() {
+        let you = |text: &str| Item::new(Kind::User, "", text);
+        let pass = |quote: &str, id: &str| {
+            let input = format!(r#"{{"name":"x","text":"Now","quote":"{quote}"}}"#);
+            tied(Kind::Tool, "mcp__hub__message_session", &input, id)
+        };
+        let mut f = Followed::with(vec![you("Do a. And b."), you("Do a. Not c."), you("Hi")]);
+        let changes = f.then(|f| {
+            f.add(vec![
+                pass("Do a", "1"),
+                pass("And b", "2"),
+                pass("Hi", "3"),
+                tied(Kind::Result, "", "Sent.", "1"),
+                tied(Kind::Result, "", "Sent.", "2"),
+                tied(Kind::Result, "failed", "No.", "3"),
+            ]);
+        });
+        let went: Vec<_> = (0..3).map(|i| f.feed.passed_on(i).to_vec()).collect();
+        assert_eq!(went, [vec![4], vec![3], vec![]]);
+        assert!(changes.contains(&Change::Changed(0)) && changes.contains(&Change::Changed(1)));
+    }
+
+    #[test]
+    fn the_persons_words_stand_apart_from_the_orchestrators() {
+        let own = "[hub] Message from the orchestrator o:\n\nNow";
+        let part = format!("{}\n\nb", passed::PART);
+        let whole =
+            |after: &str| Item::new(Kind::Report, "", passed::wrap("a\n\nb", "o", 0, 0, after));
+        let mut f = Followed::with(vec![whole(&format!("{part}\n\n{own}")), whole(&part)]);
+        let fold = Part::Fold(Fold::default());
+        assert_eq!(f.parts(), [&Part::Person, &fold, &Part::Person]);
+        assert_eq!(f.feed.text_to_copy(0, false), "a\n\nb");
+        assert_eq!(
+            words::of_letter(f.feed.text(0)),
+            ("Message from the orchestrator o: Now".into(), "Now")
+        );
+        f.then(|f| f.toggle(1));
+        assert_eq!(f.feed.rows().len(), 4);
+        assert_eq!(f.feed.text_to_copy(2, true), "Now");
     }
 
     #[test]

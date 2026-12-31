@@ -624,6 +624,20 @@ Shall I go ahead?"#,
         claude(
             "The exploration is done: the cart asks the stock service **once per row**, one after another. With one call for the whole cart it should go from 4.1 to about 0.3 seconds. I'm adding that as the fix for #1419.",
         ),
+        you("Good. For the VAT: round per row, not per order.\n\nAnd the gift cards mustn't touch the campaign code."),
+    ]);
+    v.extend(call(
+        "mcp__hub__message_session",
+        json!({"name":"1415-vat","quote":"For the VAT: round per row, not per order.","text":"This settles your open question. Add a test for an order with both rates."}),
+        "Sent.",
+    ));
+    v.extend(call(
+        "mcp__hub__message_session",
+        json!({"name":"1412-gift-cards","quote":"the gift cards mustn't touch the campaign code"}),
+        "Sent.",
+    ));
+    v.extend([
+        claude("Passed both on to the deliveries they concern."),
         between(
             "[hub] Automated report from session 1412-gift-cards: QUESTION: Can a gift card pay for shipping?\n\nThe issue doesn't say. The accounting export has one row per kind of payment, so it matters before I write the migration.",
         ),
@@ -719,6 +733,16 @@ fn vat() -> Vec<Item> {
         claude("The rounding is done per order and not per row. With enough decimals the difference shows: **0.1428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428571428**."),
         claude("The old migration has a name that is hard to fit anywhere: `src/Checkout.Data/Migrations/2024/20240611093042_VatRatePerRowInsteadOfPerOrderBecauseCampaignsCanMixGoodsWithDifferentRates.Designer.cs`"),
     ]);
+    v.push(between(&hub_core::passed::wrap(
+        "Good. For the VAT: round per row, not per order.\n\nAnd the gift cards mustn't touch the campaign code.",
+        "checkout",
+        3,
+        0,
+        &format!(
+            "{}\n\nFor the VAT: round per row, not per order.\n\n[hub] Message from the orchestrator checkout:\n\nThis settles your open question. Add a test for an order with both rates.",
+            hub_core::passed::PART
+        ),
+    )));
     v.push(Item {
         tool_id: "running".into(),
         ..Item::new(Kind::Tool, "Bash", "dotnet build -warnaserror")

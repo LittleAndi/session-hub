@@ -78,6 +78,18 @@ impl Plan {
         self.items.iter().find(|i| i.key() == key)
     }
 
+    /// The item that a session's name points out: `remove-checks` for one with that id, and `12-gift-cards` for number
+    /// 12. None when several fit, such as the same number in two repositories.
+    pub fn named(&self, session: &str) -> Option<&Item> {
+        let first = session.split('-').next().unwrap_or("");
+        let fits = |i: &&Item| {
+            let number = i.id.chars().all(|c| c.is_ascii_digit());
+            i.id.eq_ignore_ascii_case(session) || (number && i.id == first)
+        };
+        let mut all = self.items.iter().filter(fits);
+        all.next().filter(|_| all.next().is_none())
+    }
+
     /// A plan as an orchestrator writes it, or what is wrong with it, in words for the orchestrator.
     pub fn read(input: &Value) -> Result<Plan, String> {
         let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
@@ -171,6 +183,28 @@ mod tests {
         assert_eq!(plan.items[1].after, ["shop#12"]);
         assert_eq!(plan.items[2].after, ["stock#12"]);
         assert_eq!(plan.gate, None);
+    }
+
+    #[test]
+    fn a_name_points_out_an_item() {
+        let item = |repo: &str, id: &str| json!({"repo":repo,"id":id,"title":"t","start":"now"});
+        let plan = Plan::read(&json!({"items":[
+            item("shop", "12"), item("shop", "13"), item("stock", "13"), item("shop", "remove-checks")]}))
+        .unwrap();
+        let named = |name: &str| plan.named(name).map(Item::key);
+        assert_eq!(named("remove-checks").unwrap(), "shop#remove-checks");
+        assert_eq!(named("12").unwrap(), "shop#12");
+        assert_eq!(named("12-gift-cards").unwrap(), "shop#12");
+        for none in [
+            "13-vat",
+            "1",
+            "123-x",
+            "remove",
+            "remove-checks-2",
+            "gift-12",
+        ] {
+            assert_eq!(named(none), None, "{none}");
+        }
     }
 
     #[test]

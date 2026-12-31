@@ -1552,6 +1552,40 @@ fn approved_without_question(plan: &serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn a_plan_finds_the_work_that_was_started_without_it() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let mut ask = |tool: &str, input: serde_json::Value, answer: &str| {
+        send(&hub, &id, &call(tool, input)).unwrap();
+        window.until(answer, |w| {
+            w.state == State::Idle && w.items.iter().any(|i| i.text.contains(answer))
+        });
+    };
+    let new = |name: &str, role: &str| json!({"name":name,"role":role,"brief":"hello"});
+    ask(
+        "start_session",
+        new("remove-checks", "delivery"),
+        "Started remove-checks",
+    );
+    ask("start_session", new("why", "exploration"), "Started why");
+    let item = |id: &str| json!({"repo":"shop","id":id,"title":"T","start":"now"});
+    let plan = json!({"items":[item("remove-checks"), item("12"), item("why")]});
+    ask("plan", plan, "The plan is saved");
+    ask(
+        "start_session",
+        new("12-gift-cards", "delivery"),
+        "Started 12-gift-cards",
+    );
+    let of = |name: &str| session(&hub, name).item;
+    assert_eq!(of("remove-checks").as_deref(), Some("shop#remove-checks"));
+    assert_eq!(of("12-gift-cards").as_deref(), Some("shop#12"));
+    assert_eq!(of("why"), None);
+    quit(&hub);
+}
+
+#[test]
 fn an_orchestrator_cannot_approve_its_own_plan() {
     let folder = Folder::new();
     let hub = hub_in(&folder);
