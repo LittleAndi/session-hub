@@ -68,6 +68,10 @@ pub enum Request {
         session: String,
         answers: Vec<String>,
     },
+    /// The person needs no reminder of what the session waits for them to decide.
+    Seen { session: String },
+    /// The person looks at what needs them, so ask now what has become of the pull requests.
+    Look,
     /// Write, change or remove one of an orchestrator's notes. `n` 0 is a new one, and no text removes it.
     Note { session: String, note: Note },
     /// After `/clear` in an orchestrator: start afresh with the notes as they are, or keep going.

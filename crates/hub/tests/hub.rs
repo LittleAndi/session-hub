@@ -8,6 +8,7 @@ use hub_core::account::Account;
 use hub_core::claude::transcript_in;
 use hub_core::conversation::{Item, Kind};
 use hub_core::notes::{About, Note};
+use hub_core::pull::PullState;
 use hub_core::search::Found;
 use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
 use hub_core::settings::{ForNew, Settings};
@@ -15,6 +16,7 @@ use hub_core::wire::{Answer, NewSession, Request};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -81,6 +83,7 @@ fn config(folder: &Folder) -> Config {
         claude: Some(STAND_IN.into()),
         claude_config: Some(folder.0.join("claude")),
         idle: None,
+        ask_pull: |_| Err("Nobody to ask.".into()),
     }
 }
 
@@ -675,6 +678,54 @@ fn an_orchestrator_passes_on_what_the_person_wrote() {
         w.items.iter().filter(told).count() == 2
     });
     assert!(!old.items.iter().any(|i| i.text.contains(more)));
+    quit(&hub);
+}
+
+#[test]
+fn a_review_waits_for_the_person_until_the_pull_request_is_merged() {
+    static SERVER: Mutex<Option<PullState>> = Mutex::new(None);
+    let set = |state| *SERVER.lock().unwrap() = state;
+    let folder = Folder::new();
+    let start_hub = || {
+        let ask_pull = |url: &str| {
+            assert_eq!(url, "https://github.com/a/b/pull/7");
+            SERVER.lock().unwrap().ok_or("No answer.".into())
+        };
+        Hub::start(Config {
+            ask_pull,
+            ..config(&folder)
+        })
+        .unwrap()
+    };
+    let hub = start_hub();
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let review = json!({"kind":"IN_REVIEW","summary":"Ready for you",
+        "details":"Merge now? https://github.com/a/b/pull/7/files"});
+    let mut child = Window::on_only(&hub, "x");
+    send(&hub, &id, &start("x", "delivery", &call("report", review))).unwrap();
+    child.until("idle", |w| w.state == State::Idle && w.items.len() > 2);
+    let now = |hub: &Hub| session(hub, "x");
+    let reported = now(&hub).review().unwrap().clone();
+    assert!(reported.at > 0 && reported.details.starts_with("Merge now?"));
+    assert_eq!(now(&hub).pull.unwrap().state, None);
+
+    // The person can take it off the list, and it stays off.
+    let x = now(&hub).id;
+    hub.ask(Request::Seen { session: x }).unwrap();
+    assert_eq!(now(&hub).review(), None);
+    quit(&hub);
+
+    // It is merged in the browser. Nobody hears of it as long as the server can't be asked.
+    let hub = start_hub();
+    assert_eq!(now(&hub).pull.unwrap().state, None);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    set(Some(PullState::Merged));
+    hub.ask(Request::Look).unwrap();
+    let told = "[hub] The pull request of session x is merged\n\nhttps://github.com/a/b/pull/7";
+    window.until("told", |w| {
+        w.state == State::Idle && w.items.iter().any(|i| i.text == told)
+    });
+    assert!(now(&hub).pull.unwrap().is_merged());
     quit(&hub);
 }
 
