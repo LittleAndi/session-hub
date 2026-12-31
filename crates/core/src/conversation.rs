@@ -124,8 +124,24 @@ fn text_item(kind: Kind, t: &str) -> Option<Item> {
         let (name, args) = (part("command-name")?, part("command-args").unwrap_or(""));
         return Some(Item::new(kind, "", format!("{name} {args}").trim_end()));
     }
-    let hidden = ["<system-reminder>", "<task-notification>"];
-    (!t.is_empty() && !hidden.iter().any(|h| t.starts_with(h))).then(|| Item::new(kind, "", t))
+    let hidden = [
+        "<system-reminder>",
+        "<task-notification>",
+        "<agent-message",
+        "<cross-session-message",
+    ];
+    let hidden = hidden.iter().any(|h| t.starts_with(h));
+    let own = kind == Kind::User && is_claude_codes(t);
+    (!t.is_empty() && !hidden && !own).then(|| Item::new(kind, "", t))
+}
+
+/// Something that Claude Code adds for Claude in the person's place: a note after reading a picture, or a skill's
+/// text. It is marked where it comes from, but not in conversations that were kept before the hub left it out.
+pub fn is_claude_codes(text: &str) -> bool {
+    let on_picture =
+        |l: &str| l.starts_with("[Image: original ") && l.contains(" Multiply coordinates by ");
+    text.starts_with("Base directory for this skill: ")
+        || (!text.is_empty() && text.lines().all(on_picture))
 }
 
 /// What a tool call does, in full enough form to decide on: the command, or the change as a diff.
@@ -194,6 +210,16 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const PICTURE: &str = "[Image: original 3000x2000, displayed at 2000x1333. Multiply coordinates by 1.50 to map to original image.]";
+
+    #[test]
+    fn a_note_on_a_picture_is_not_the_persons() {
+        assert!(is_claude_codes(PICTURE));
+        assert!(is_claude_codes(&format!("{PICTURE}\n{PICTURE}")));
+        assert!(!is_claude_codes(&format!("{PICTURE}\nWhat is this?")));
+        assert!(!is_claude_codes(""));
+    }
+
     #[test]
     fn text_and_tool_call() {
         let got = items_of(&json!({"type":"assistant","message":{"content":[
@@ -244,6 +270,10 @@ mod tests {
             json!({"type":"user","message":{"content":"<system-reminder>x</system-reminder>"}}),
             json!({"type":"user","isCompactSummary":true,"message":{"content":"x"}}),
             json!({"type":"user","message":{"content":"<task-notification>x</task-notification>"}}),
+            json!({"type":"user","message":{"content":"<agent-message from=\"a\">x</agent-message>"}}),
+            json!({"type":"user","message":{"content":"<cross-session-message from=\"a\">x</cross-session-message>"}}),
+            // As Claude Code 2.1.358 writes it to the stream. In a transcript it has isMeta.
+            json!({"type":"user","isSynthetic":true,"message":{"content":[{"type":"text","text":PICTURE}]}}),
             json!({"type":"system","subtype":"init"}),
         ] {
             assert_eq!(items_of(&hidden), vec![], "{hidden}");

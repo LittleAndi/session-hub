@@ -38,7 +38,7 @@ One limit (four) covers the processes of all sessions that orchestrators have st
 
 A delivery gets a git worktree in `.claude/worktrees` of the repository, on the newest commit of the default branch, before its process starts. Without one it doesn't start, so it never works in the person's checkout. A folder that isn't in a repository is used as it is. The worktree is removed when the session has reported `DONE`, its process has ended, and merging what it holds into the default branch would change nothing, which also recognizes a squash merge. Anything uncommitted keeps it. If the session is woken later, it gets a new one in the same place, since Claude Code finds a conversation by its folder.
 
-An orchestrator keeps its plan in its record, through a tool. While the plan waits for the person's go the hub starts no deliveries for it. The person gives the go with a button, or in words that the orchestrator reads. It can't lift the wait before the person has said something.
+An orchestrator keeps its plan in its record, through a tool. While the plan waits for the person's go the hub starts no deliveries for it. The person gives the go with a button, or in words that the orchestrator reads. It can't lift the wait before the person has said something. A session belongs to the item that it was started for. A delivery that was started before the plan, or without an item, belongs to the one that its name points out.
 
 Every session can keep a short list of its own steps in its record, also through a tool. It writes the whole list each time. Claude Code's own task tools aren't used: on newer models they are off unless `CLAUDE_CODE_ENABLE_TODO_TOOLS` or `--allowedTools` turns them on, and then they are hidden until the model searches for them.
 

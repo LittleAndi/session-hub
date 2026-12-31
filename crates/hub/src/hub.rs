@@ -597,6 +597,9 @@ impl Inner {
         }
         let n = self.sessions.len();
         self.log.note(&format!("sessions found: {n}"));
+        for at in 0..n {
+            self.follow_plan(at);
+        }
     }
 
     /// Go on with the turns that the last hub's end cut off, so that nobody has to notice and ask.
@@ -884,6 +887,7 @@ impl Inner {
             self.sessions[me].gate_from = self.transcript_length(me);
         }
         self.changed(me);
+        self.follow_plan(me);
         Ok(if waits {
             "The person sees the plan. Deliveries can't start before their go, so end your turn. Their answer \
              arrives as a message."
@@ -891,6 +895,34 @@ impl Inner {
             "The plan is saved."
         }
         .into())
+    }
+
+    /// Whether one of orchestrator `me`'s sessions works on the item.
+    fn is_taken(&self, me: usize, key: &str) -> bool {
+        let id = Some(&self.sessions[me].record.session.id);
+        let mut all = self.sessions.iter().map(|r| &r.record.session);
+        all.any(|s| s.parent.as_ref() == id && s.item.as_deref() == Some(key))
+    }
+
+    /// A delivery may have been started before the plan, or without saying which item it is for. Its name can tell.
+    fn follow_plan(&mut self, me: usize) {
+        let Some(plan) = self.sessions[me].record.session.plan.clone() else {
+            return;
+        };
+        let id = self.sessions[me].record.session.id.clone();
+        // The newest first, as the window has it when there have been several.
+        for at in (0..self.sessions.len()).rev() {
+            let s = &self.sessions[at].record.session;
+            let has_one = s.item.as_ref().is_some_and(|i| plan.item(i).is_some());
+            if s.parent.as_ref() != Some(&id) || s.role != Role::Delivery || has_one {
+                continue;
+            }
+            let key = plan.named(&s.name).map(|i| i.key());
+            if let Some(key) = key.filter(|k| !self.is_taken(me, k)) {
+                self.sessions[at].record.session.item = Some(key);
+                self.changed(at);
+            }
+        }
     }
 
     fn put_away(&mut self, at: usize, away: bool) -> Answer<()> {
@@ -1525,7 +1557,11 @@ impl Inner {
             ));
         }
         let mine = self.sessions[me].record.session.clone();
-        let item = Some(arg("item")).filter(|i| !i.is_empty());
+        let said = Some(arg("item")).filter(|i| !i.is_empty());
+        let named = mine.plan.as_ref().and_then(|p| p.named(name));
+        let named = named.map(|i| i.key()).filter(|_| role == Role::Delivery);
+        let named = named.filter(|key| !self.is_taken(me, key));
+        let item = said.or(named.as_deref());
         if let Some(plan) = &mine.plan {
             if plan.gate.is_some() && role == Role::Delivery {
                 return Err(
