@@ -20,10 +20,10 @@ use hub_core::conversation::{CUT_OFF, Item, Kind, items_of, read_transcript};
 use hub_core::notes::{self, as_text};
 use hub_core::passed;
 use hub_core::pictures;
-use hub_core::plan::{Plan, Start};
+use hub_core::plan::{self, Plan, Start};
 use hub_core::pull::{self, Pull, PullState};
 use hub_core::search::{Most, before_compact, search};
-use hub_core::session::{Earlier, Mode, Need, Reported, Role, Session, Setup, State, Update};
+use hub_core::session::{self, Earlier, Mode, Need, Reported, Role, Session, Setup, State, Update};
 use hub_core::settings::Settings;
 pub use hub_core::steps;
 use hub_core::wire::NewSession;
@@ -403,6 +403,11 @@ impl Inner {
         // One that says that it is done has told the orchestrator what came of it.
         let done = r.record.session.reported.as_ref();
         let told = before.is_none() && done.is_some_and(|r| r.kind == "DONE");
+        let parent = r.record.session.parent.clone().unwrap_or_default();
+        let parent = self.find(&parent).ok();
+        // Unless something waited for the answer.
+        let told = told && parent.is_some_and(|p| self.ready_after(p, at).is_empty());
+        let r = &mut self.sessions[at];
         if !what.is_empty() && !told {
             r.record.owes = false;
             r.record.reports.push(Report {
@@ -417,8 +422,7 @@ impl Inner {
         if !what.is_empty() {
             self.note(at, &format!("has a pull request that {what}"));
         }
-        let parent = self.sessions[at].record.session.parent.clone();
-        if let Ok(parent) = self.find(&parent.unwrap_or_default()) {
+        if let Some(parent) = parent {
             self.pass_on_reports(parent);
         }
         if self.sessions[at].is_done() {
@@ -688,6 +692,10 @@ impl Inner {
                 let at = self.find(&session)?;
                 self.are_there(&pictures)?;
                 self.go(at, &answers, pictures)?;
+            }
+            Request::Early { session, item } => {
+                let at = self.find(&session)?;
+                self.start_early(at, &item)?;
             }
             Request::Seen { session } => {
                 let at = self.find(&session)?;
@@ -1211,6 +1219,30 @@ impl Inner {
         Ok(())
     }
 
+    /// The person doesn't want an item to wait for the ones before it. The orchestrator starts it, since it writes the
+    /// brief.
+    fn start_early(&mut self, at: usize, key: &str) -> Answer<()> {
+        let plan = self.sessions[at].record.session.plan.as_ref();
+        let plan = plan.filter(|p| !p.over && p.gate.is_none());
+        let item = plan.and_then(|p| p.item(key));
+        let (Some(plan), Some(item)) = (plan, item) else {
+            return Err("The plan has changed meanwhile.".into());
+        };
+        let left = plan.waits_for(item, |k| self.is_finished(at, k)).join(", ");
+        if left.is_empty() {
+            return Err("It doesn't wait for anything any more.".into());
+        }
+        let title = &item.title;
+        let text = format!("Start {key} now ({title}). It doesn't have to wait for {left}.");
+        self.send(at, Kind::User, &text)?;
+        if let Some(plan) = &mut self.sessions[at].record.session.plan {
+            let same = plan.items.iter_mut().filter(|i| i.key() == key);
+            same.for_each(|i| i.early = true);
+        }
+        self.changed(at);
+        Ok(())
+    }
+
     /// An orchestrator sets, changes or clears its plan.
     fn set_plan(&mut self, me: usize, input: &Value) -> Answer<String> {
         let mut new = match input["clear"] == true {
@@ -1252,6 +1284,13 @@ impl Inner {
             }
         }
         let gone = new.is_none();
+        // What the person has decided, which the orchestrator doesn't know how to say.
+        let old = self.sessions[me].record.session.plan.as_ref();
+        if let (Some(old), Some(new)) = (old.filter(|p| !p.over), &mut new) {
+            for item in &mut new.items {
+                item.early = old.item(&item.key()).is_some_and(|i| i.early);
+            }
+        }
         self.sessions[me].record.session.plan = new;
         if first && self.sessions[me].record.session.state == State::Terminal {
             self.sessions[me].record.gate_from = self.transcript_length(me);
@@ -1269,11 +1308,85 @@ impl Inner {
         .into())
     }
 
+    /// The sessions that orchestrator `me` has started.
+    fn children(&self, me: usize) -> impl Iterator<Item = &Session> {
+        let id = Some(&self.sessions[me].record.session.id);
+        let all = self.sessions.iter().map(|r| &r.record.session);
+        all.filter(move |s| s.parent.as_ref() == id)
+    }
+
+    fn is_finished(&self, me: usize, key: &str) -> bool {
+        session::is_finished(self.children(me), key)
+    }
+
+    /// Why a delivery can't start for an item yet, in words for the orchestrator.
+    fn may_start(&self, me: usize, plan: &Plan, item: &plan::Item) -> Answer<()> {
+        let key = item.key();
+        let on = |key: &str| {
+            let mut all = self.sessions.iter().rev().filter(|r| {
+                let s = &r.record.session;
+                s.role == Role::Delivery
+                    && s.parent.as_ref() == Some(&self.sessions[me].record.session.id)
+                    && s.item.as_deref() == Some(key)
+            });
+            all.next()
+        };
+        // One that an error has stopped may be beyond help.
+        let failed = |r: &Run| r.items.last().is_some_and(|i| i.kind == Kind::Error);
+        if let Some(r) = on(&key).filter(|r| r.record.session.can_go_on() && !failed(r)) {
+            return Err(format!(
+                "Session {} already works on {key}. Write to it with message_session. If this is other work, leave \
+                 item out and give it a name that doesn't begin with the item's.",
+                r.record.session.name
+            ));
+        }
+        let why = |key: &&str| {
+            let Some(s) = on(key).map(|r| &r.record.session) else {
+                return format!("{key}, which no delivery works on");
+            };
+            match s.pull.as_ref().and_then(|p| p.state) {
+                Some(PullState::Open) => format!("{key}, whose pull request isn't merged"),
+                Some(PullState::Closed) => {
+                    format!("{key}, whose pull request was closed without being merged")
+                }
+                _ => format!("{key}, which session {} hasn't finished", s.name),
+            }
+        };
+        let left = plan.waits_for(item, |k| self.is_finished(me, k));
+        if left.is_empty() {
+            return Ok(());
+        }
+        let left: Vec<_> = left.iter().map(why).collect();
+        Err(format!(
+            "{key} waits for {}. You will hear when nothing is left. If the person has decided not to wait, or it was \
+             done outside the app, change the item's after in the plan first.",
+            left.join(", and for ")
+        ))
+    }
+
+    /// The items in orchestrator `me`'s plan that waited for session `at` and can start now.
+    fn ready_after(&self, me: usize, at: usize) -> Vec<String> {
+        let s = &self.sessions[at].record.session;
+        let plan = self.sessions[me].record.session.plan.as_ref();
+        let plan = plan.filter(|p| !p.over && p.gate.is_none());
+        let (Some(plan), Some(own)) = (plan, &s.item) else {
+            return vec![];
+        };
+        if !s.is_finished() {
+            return vec![];
+        }
+        let ready = plan.items.iter().filter(|i| {
+            i.after.contains(own)
+                && matches!(i.start, Start::Now | Start::Later)
+                && !self.is_taken(me, &i.key())
+                && plan.waits_for(i, |k| self.is_finished(me, k)).is_empty()
+        });
+        ready.map(plan::Item::key).collect()
+    }
+
     /// Whether one of orchestrator `me`'s sessions works on the item.
     fn is_taken(&self, me: usize, key: &str) -> bool {
-        let id = Some(&self.sessions[me].record.session.id);
-        let mut all = self.sessions.iter().map(|r| &r.record.session);
-        all.any(|s| s.parent.as_ref() == id && s.item.as_deref() == Some(key))
+        self.children(me).any(|s| s.item.as_deref() == Some(key))
     }
 
     /// A delivery may have been started before the plan, or without saying which item it is for. Its name can tell.
@@ -2042,7 +2155,8 @@ impl Inner {
         let plan = mine.plan.as_ref().filter(|p| !p.over);
         let named = plan.and_then(|p| p.named(name));
         let named = named.map(|i| i.key()).filter(|_| role == Role::Delivery);
-        let named = named.filter(|key| !self.is_taken(me, key));
+        // Another for something that is finished is taken to be other work.
+        let named = named.filter(|key| !self.is_finished(me, key));
         let item = said.or(named.as_deref());
         if let Some(plan) = plan {
             if plan.gate.is_some() && role == Role::Delivery {
@@ -2062,6 +2176,9 @@ impl Inner {
                 return Err(format!(
                     "The plan says that {key} doesn't start. Change the plan first."
                 ));
+            }
+            if let Some((_, Some(i))) = found.filter(|_| role == Role::Delivery) {
+                self.may_start(me, plan, i)?;
             }
         } else if item.is_some() {
             return Err("You have no plan. Set one with the plan tool, or leave item out.".into());
@@ -2236,6 +2353,20 @@ impl Inner {
                         r.summary, r.details
                     ),
                 };
+                // Not while the hub is asking what has become of its pull request. That is told when it is known.
+                let asks = record
+                    .session
+                    .pull
+                    .as_ref()
+                    .is_some_and(|p| p.state.is_none());
+                let ready = self.ready_after(to, at);
+                if matches!(r.kind.as_str(), "DONE" | PULL) && !asks && !ready.is_empty() {
+                    text = format!(
+                        "{}\n\nThis was the last that these items in your plan waited for: {}",
+                        text.trim_end(),
+                        ready.join(", ")
+                    );
+                }
                 if !record.direct.is_empty() {
                     text = format!(
                         "{}\n\nSince you last heard from it, the person has written this to it directly:\n\n{}",

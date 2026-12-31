@@ -77,6 +77,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pictures: Vec<String>,
     },
+    /// Start an item in an orchestrator's plan without waiting for the ones before it.
+    Early { session: String, item: String },
     /// The person needs no reminder of what the session waits for them to decide.
     Seen { session: String },
     /// The person looks at what needs them, so ask now what has become of the pull requests.

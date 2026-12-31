@@ -149,6 +149,7 @@ export component App inherits Window {
     in property <bool> plan-numbered;
     in property <[PlanRow]> plan-others;
     in property <string> plan-others-are;
+    callback start-early(item: string);
     in property <NeedView> go;
 
     // The message box.
@@ -559,6 +560,7 @@ export component App inherits Window {
                             others-are: root.plan-others-are;
                             go: root.go;
                             open(id) => { root.choose(id); input.focus(); }
+                            early(item) => { root.start-early(item); }
                             submit(id) => { root.submit(id); }
                             write(id, q, text) => { root.write(id, q, text); }
                         }

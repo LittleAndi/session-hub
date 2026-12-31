@@ -22,7 +22,7 @@ use hub_core::conversation::{Item, Kind};
 use hub_core::notes::Note;
 use hub_core::pull::Pull;
 use hub_core::search::Found;
-use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update};
+use hub_core::session::{Mode, Need, Role, Session, Setup, State, Update, is_finished};
 use hub_core::settings::{ForNew, Settings, Told};
 use hub_core::steps::{now, progress};
 use hub_core::wire::{Answer, NewSession, Outcome, Request};
@@ -163,6 +163,13 @@ impl Window {
                     w.choose(&parent);
                 }
             });
+        });
+        app.on_start_early(|item| {
+            with(|w| {
+                let session = w.selected.clone();
+                let item = item.into();
+                w.request(Request::Early { session, item }, Window::done);
+            })
         });
         app.on_go_to(|name| {
             with(|w| {
@@ -936,8 +943,12 @@ impl Window {
             all.find(|e| e.session.item.as_deref() == Some(key))
                 .map(work)
         };
+        let finished = |key: &str| {
+            let all = self.entries.iter().filter(own).map(|e| &e.session);
+            is_finished(all, key)
+        };
         let of_plan = session.plan.as_ref();
-        let items = of_plan.map_or(vec![], |p| plan::rows(p, works_on));
+        let items = of_plan.map_or(vec![], |p| plan::rows(p, works_on, finished));
         let in_plan = |e: &&Entry| {
             let item = e.session.item.as_deref();
             item.is_some_and(|i| of_plan.is_some_and(|p| p.item(i).is_some()))

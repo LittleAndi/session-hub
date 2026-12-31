@@ -4,7 +4,7 @@ use crate::commands::Command;
 use crate::conversation::Item;
 use crate::notes::Note;
 use crate::plan::Plan;
-use crate::pull::Pull;
+use crate::pull::{Pull, PullState};
 use crate::settings::{Settings, Told};
 use crate::steps::Step;
 use serde::{Deserialize, Serialize};
@@ -187,6 +187,22 @@ impl Need {
 }
 
 impl Session {
+    /// What it was started for is there to build on: its pull request is merged, or it says that it is done and nothing
+    /// is known of a pull request.
+    pub fn is_finished(&self) -> bool {
+        match self.pull.as_ref().and_then(|p| p.state) {
+            Some(state) => state == PullState::Merged,
+            None => self.reported.as_ref().is_some_and(|r| r.kind == "DONE"),
+        }
+    }
+
+    /// Writing to it is better than starting another for the same work.
+    pub fn can_go_on(&self) -> bool {
+        let closed = self.pull.as_ref().is_some_and(Pull::is_over);
+        let parked = self.reported.as_ref().is_some_and(|r| r.kind == "PARKED");
+        !closed && !parked && !self.is_finished()
+    }
+
     /// The report with which it waits for the person's decision, such as to merge its pull request.
     pub fn review(&self) -> Option<&Reported> {
         let resting = matches!(self.state, State::Idle | State::Stopped);
@@ -194,6 +210,17 @@ impl Session {
         let waits = |r: &&Reported| r.kind == "IN_REVIEW" && !r.seen && resting && !over;
         self.reported.as_ref().filter(waits)
     }
+}
+
+/// Whether an item in a plan is finished, from the sessions that work on it. An exploration only tells when nothing is
+/// being built.
+pub fn is_finished<'a>(sessions: impl Iterator<Item = &'a Session>, item: &str) -> bool {
+    let all: Vec<_> = sessions
+        .filter(|s| s.item.as_deref() == Some(item))
+        .collect();
+    let built = all.iter().any(|s| s.role == Role::Delivery);
+    let mut tell = all.iter().filter(|s| !built || s.role == Role::Delivery);
+    tell.any(|s| s.is_finished())
 }
 
 /// What the hub tells a window. Applied in order they give the hub's own view.
