@@ -57,6 +57,25 @@ pub fn waited(since: u64, now: u64) -> (String, bool) {
     (text, known && now >= since + 3600)
 }
 
+/// `30 December`, with the year when it is another.
+pub fn day(at: u64, now: u64) -> String {
+    local(at).map_or_else(String::new, |t| {
+        let same = local(now).is_some_and(|n| n.year() == t.year());
+        let form = if same { "%-d %B" } else { "%-d %B %Y" };
+        t.format(form).to_string()
+    })
+}
+
+/// `28 December to 31 December`, or `31 December, 09:05 to 17:20` within a day. `from` is 0 when nobody knows.
+pub fn span(from: u64, to: u64, now: u64) -> String {
+    let (first, last) = (day(from, now), day(to, now));
+    match first.as_str() {
+        "" => format!("Until {last}"),
+        _ if first == last => format!("{first}, {} to {}", time(from), time(to)),
+        _ => format!("{first} to {last}"),
+    }
+}
+
 /// How long something took: `25 s`, `4 min` or `1 h 20 min`. Nothing for what was over in a moment.
 pub fn took(from: u64, to: u64) -> Option<String> {
     let s = to.checked_sub(from).filter(|_| from > 0)?;
@@ -115,6 +134,15 @@ mod tests {
         assert_eq!(after(7200), ("Waited 2 h".into(), true));
         assert_eq!(waited(0, now), (String::new(), false));
         assert_eq!(waited(3, now), (String::new(), false));
+    }
+
+    #[test]
+    fn from_one_day_to_another() {
+        let (early, late, next) = (at(30, 9, 5), at(30, 17, 20), at(31, 8, 0));
+        assert_eq!(span(early, late, next), "30 December, 09:05 to 17:20");
+        assert_eq!(span(early, next, next), "30 December to 31 December");
+        assert_eq!(span(0, next, next), "Until 31 December");
+        assert_eq!(day(early, next + 366 * 24 * 3600), "30 December 2026");
     }
 
     #[test]
