@@ -5,6 +5,7 @@
 use crate::launch::Launch;
 use crate::log::Log;
 use crate::process::{Output, Process};
+use crate::pulls::{Asker, pause};
 use crate::roles::{MARK, for_the_person, instructions};
 use crate::store::{KINDS, Record, Report, Store, VERSION};
 use crate::terminal::is_open;
@@ -16,6 +17,7 @@ use hub_core::commands::{Command, commands_of};
 use hub_core::conversation::{Item, Kind, items_of, read_transcript};
 use hub_core::passed;
 use hub_core::plan::{Plan, Start};
+use hub_core::pull::{self, Pull, PullState};
 use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State, Update};
 use hub_core::settings::Settings;
 pub use hub_core::steps;
@@ -54,6 +56,8 @@ pub struct Config {
     pub claude_config: Option<PathBuf>,
     /// Another time than in the settings before an idle session's process is ended, for tests.
     pub idle: Option<Duration>,
+    /// How to learn what has become of a pull request.
+    pub ask_pull: Asker,
 }
 
 #[derive(Debug)]
@@ -79,6 +83,11 @@ question that was open then was cut off. That was not an answer or a refusal fro
 already done, then continue the same work from there, and ask again for what you still need. If the work was in \
 fact finished, just say so.";
 
+/// The kind of a report that the hub makes itself, about what became of a session's pull request.
+const PULL: &str = "PULL";
+/// How often the person can have the hub ask about pull requests by looking at what needs them.
+const LOOK_AGE: Duration = Duration::from_secs(15);
+
 /// The id of the request that every process begins with.
 const INIT: &str = "init";
 /// The id of a request for how much of the subscription is used.
@@ -102,6 +111,8 @@ enum Message {
     Made(String, Answer<Option<Worktree>>),
     /// Whether this session's worktree was removed.
     Removed(String, Answer<bool>),
+    /// What has become of these sessions' pull requests.
+    Pulls(Vec<(String, String, Answer<PullState>)>),
     /// Whether this session is still open in a terminal, for the window that wants it back.
     Looked(String, Answer<bool>, Sender<Outcome>),
 }
@@ -156,6 +167,8 @@ impl Hub {
             quitting: false,
             account: Account::default(),
             usage_asked: None,
+            asks_pulls: false,
+            looked: None,
             tools,
             lock,
         };
@@ -206,6 +219,10 @@ struct Inner {
     quitting: bool,
     account: Account,
     usage_asked: Option<Instant>,
+    /// Another thread is asking about pull requests.
+    asks_pulls: bool,
+    /// When the person last looked at what needs them.
+    looked: Option<Instant>,
     tools: Tools,
     lock: File,
 }
@@ -246,13 +263,17 @@ struct Run {
     to_terminal: bool,
     /// How long the transcript was when its plan began to wait for a go, if it is in a terminal.
     gate_from: u64,
+    /// When its pull request was asked about, and whether that failed. `None` to ask at once.
+    pull_asked: Option<(Instant, bool)>,
 }
 
 impl Inner {
     fn run(&mut self, messages: &Receiver<Message>) {
         loop {
             self.fill_slots();
-            let message = match self.next_sleep() {
+            self.ask_pulls();
+            let next = self.next_sleep().into_iter().chain(self.next_pull()).min();
+            let message = match next {
                 None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())),
             };
@@ -292,6 +313,112 @@ impl Inner {
             if due.is_some_and(|d| d <= Instant::now()) {
                 self.sleep(at, "has been idle, so its process ends");
             }
+        }
+    }
+
+    /// When session `at`'s pull request is to be asked about, if anything waits for the answer. While the session is
+    /// at work it knows best itself.
+    fn pull_due(&self, at: usize) -> Option<Instant> {
+        let r = &self.sessions[at];
+        let s = &r.record.session;
+        let resting = matches!(s.state, State::Idle | State::Stopped);
+        if !resting || s.pull.as_ref().is_none_or(Pull::is_over) {
+            return None;
+        }
+        let parent = self.find(s.parent.as_ref()?).ok()?;
+        if self.sessions[parent].record.session.put_away {
+            return None;
+        }
+        let reported = s.reported.as_ref().map_or(0, |r| r.at);
+        let age = (now() / 1_000_000).saturating_sub(reported);
+        Some(match r.pull_asked {
+            None => Instant::now(),
+            Some((asked, failed)) => asked + pause(age, failed),
+        })
+    }
+
+    fn next_pull(&self) -> Option<Instant> {
+        if self.asks_pulls || self.quitting {
+            return None;
+        }
+        let due = (0..self.sessions.len()).filter_map(|at| self.pull_due(at));
+        due.min()
+    }
+
+    fn ask_pulls(&mut self) {
+        if self.next_pull().is_none_or(|d| d > Instant::now()) {
+            return;
+        }
+        let mut all = vec![];
+        for at in 0..self.sessions.len() {
+            if self.pull_due(at).is_none_or(|d| d > Instant::now()) {
+                continue;
+            }
+            let r = &mut self.sessions[at];
+            r.pull_asked = Some((Instant::now(), false));
+            let s = &r.record.session;
+            all.extend(s.pull.as_ref().map(|p| (s.id.clone(), p.url.clone())));
+        }
+        self.asks_pulls = true;
+        let (ask, queue) = (self.config.ask_pull, self.queue.clone());
+        std::thread::spawn(move || {
+            // One after the other, since each is a program of its own.
+            let one = |(id, url): (String, String)| {
+                let state = ask(&url);
+                (id, url, state)
+            };
+            let _ = queue.send(Message::Pulls(all.into_iter().map(one).collect()));
+        });
+    }
+
+    fn pull_is(&mut self, id: &str, url: &str, state: Answer<PullState>) {
+        let Ok(at) = self.find(id) else { return };
+        let r = &mut self.sessions[at];
+        // It may have reported another meanwhile.
+        let Some(pull) = r.record.session.pull.as_mut().filter(|p| p.url == url) else {
+            return;
+        };
+        let Ok(state) = state else {
+            // What the program says can have the person's own words in it.
+            self.note(at, "has a pull request that could not be asked about");
+            // `None` if the person has looked meanwhile, and then it is asked again.
+            if let Some((_, failed)) = &mut self.sessions[at].pull_asked {
+                *failed = true;
+            }
+            return;
+        };
+        let before = pull.state.replace(state);
+        if before == Some(state) {
+            return;
+        }
+        let what = match state {
+            PullState::Open => "",
+            PullState::Merged => "is merged",
+            PullState::Closed => "was closed without being merged",
+        };
+        // One that says that it is done has told the orchestrator what came of it.
+        let done = r.record.session.reported.as_ref();
+        let told = before.is_none() && done.is_some_and(|r| r.kind == "DONE");
+        if !what.is_empty() && !told {
+            r.record.owes = false;
+            r.record.reports.push(Report {
+                kind: PULL.into(),
+                summary: what.into(),
+                details: url.into(),
+                at: now() / 1_000_000,
+                delivered: false,
+            });
+        }
+        self.changed(at);
+        if !what.is_empty() {
+            self.note(at, &format!("has a pull request that {what}"));
+        }
+        let parent = self.sessions[at].record.session.parent.clone();
+        if let Ok(parent) = self.find(&parent.unwrap_or_default()) {
+            self.pass_on_reports(parent);
+        }
+        if self.sessions[at].is_done() {
+            self.tidy();
         }
     }
 
@@ -476,6 +603,12 @@ impl Inner {
                     }
                 }
             }
+            Message::Pulls(all) => {
+                self.asks_pulls = false;
+                for (id, url, state) in all {
+                    self.pull_is(&id, &url, state);
+                }
+            }
             Message::Output(id, number, output) => {
                 if let Ok(at) = self.find(&id)
                     && self.sessions[at].number == number
@@ -524,6 +657,20 @@ impl Inner {
             Request::Go { session, answers } => {
                 let at = self.find(&session)?;
                 self.go(at, &answers)?;
+            }
+            Request::Seen { session } => {
+                let at = self.find(&session)?;
+                if let Some(r) = &mut self.sessions[at].record.session.reported {
+                    r.seen = true;
+                }
+                self.changed(at);
+            }
+            Request::Look => {
+                // Not again for someone who goes back and forth.
+                if self.looked.is_none_or(|l| l.elapsed() > LOOK_AGE) {
+                    self.looked = Some(Instant::now());
+                    self.sessions.iter_mut().for_each(|r| r.pull_asked = None);
+                }
             }
             Request::PutAway { session, away } => {
                 let at = self.find(&session)?;
@@ -599,6 +746,7 @@ impl Inner {
             if record.session.state != State::Terminal {
                 record.session.state = State::Stopped;
             }
+            bring_up_to_date(&mut record);
             let commands = self.store.commands(&record.session.id);
             self.sessions.push(Run {
                 commands,
@@ -764,6 +912,7 @@ impl Inner {
                 actual: None,
                 state: State::Stopped,
                 reported: None,
+                pull: None,
                 plan: None,
                 item: None,
                 steps: vec![],
@@ -1732,7 +1881,7 @@ impl Inner {
                 let asks: Vec<_> = r.session.needs.iter().map(|n| &n.tool).collect();
                 json!({"name":r.session.name,"role":r.session.role,"state":r.session.state,
                     "folder":r.session.folder,"item":r.session.item,"brief":cut(&r.brief, 200),"progress":steps::progress(&r.session.steps),
-                    "last_report":last,
+                    "last_report":last,"pull_request":r.session.pull,
                     "waits_for_the_person":asks,"the_person_wrote_to_it":r.direct})
             })
             .collect();
@@ -1754,17 +1903,34 @@ impl Inner {
         let record = &mut self.sessions[me].record;
         // Having started isn't what came of it.
         record.owes &= kind == "STARTED";
+        let links = pull::find(&summary).or_else(|| pull::find(details));
+        if let Some(url) = links.filter(|_| matches!(kind, "PR" | "IN_REVIEW" | "DONE")) {
+            record.session.pull = Some(Pull { url, state: None });
+        } else if let Some(pull) = record.session.pull.as_mut().filter(|_| kind == "DONE") {
+            // It may have been merged since the last time, so what is known is too old.
+            pull.state = None;
+        }
+        let details = passed::unmarked(details);
         record.session.reported = Some(Reported {
             kind: kind.into(),
             summary: summary.clone(),
+            details: match kind {
+                "IN_REVIEW" => cut(&details, 600),
+                _ => String::new(),
+            },
+            at: now() / 1_000_000,
+            seen: false,
         });
         record.reports.push(Report {
             kind: kind.into(),
             summary,
-            details: passed::unmarked(details),
+            details,
             at: now() / 1_000_000,
             delivered: false,
         });
+        // One that was just opened isn't merged yet.
+        let fresh = (kind != "DONE").then(|| (Instant::now(), false));
+        self.sessions[me].pull_asked = fresh;
         // Kept before it is sent, so that it isn't lost if that fails.
         self.changed(me);
         self.note(me, &format!("reported {kind}"));
@@ -1792,10 +1958,16 @@ impl Inner {
                 if r.delivered {
                     continue;
                 }
-                let mut text = format!(
-                    "{MARK} Automated report from session {name}: {}: {}\n\n{}",
-                    r.kind, r.summary, r.details
-                );
+                let mut text = match r.kind.as_str() {
+                    PULL => format!(
+                        "{MARK} The pull request of session {name} {}\n\n{}",
+                        r.summary, r.details
+                    ),
+                    kind => format!(
+                        "{MARK} Automated report from session {name}: {kind}: {}\n\n{}",
+                        r.summary, r.details
+                    ),
+                };
                 if !record.direct.is_empty() {
                     text = format!(
                         "{}\n\nSince you last heard from it, the person has written this to it directly:\n\n{}",
@@ -1888,7 +2060,10 @@ impl Inner {
             return;
         };
         if let Err(e) = self.send(parent, Kind::Report, text) {
-            self.note(parent, &format!("did not hear that a session stopped: {e}"));
+            self.note(
+                parent,
+                &format!("did not hear from the hub about a session: {e}"),
+            );
         }
     }
 }
@@ -1915,6 +2090,7 @@ impl Run {
             outdated: false,
             to_terminal: false,
             gate_from: 0,
+            pull_asked: None,
         }
     }
 
@@ -1953,7 +2129,7 @@ impl Run {
         let quiet = self.process.is_none() && !self.git;
         quiet
             && self.record.session.state == State::Stopped
-            && last.is_some_and(|r| r.kind == "DONE")
+            && last.is_some_and(|r| matches!(r.kind.as_str(), "DONE" | PULL))
     }
 
     /// Since when nothing would be lost if its process ended. `None` when something would, or there is none.
@@ -1990,6 +2166,30 @@ impl Run {
 fn cut(text: &str, letters: usize) -> String {
     let end = text.char_indices().nth(letters);
     end.map_or(text.into(), |(at, _)| format!("{} …", &text[..at]))
+}
+
+/// What an earlier hub didn't keep of a session's last report.
+fn bring_up_to_date(record: &mut Record) {
+    let last = record.reports.iter().rfind(|r| r.kind != PULL);
+    let (Some(last), Some(reported)) = (last, record.session.reported.as_mut()) else {
+        return;
+    };
+    if reported.at > 0 {
+        return;
+    }
+    reported.at = last.at;
+    if last.kind == "IN_REVIEW" {
+        reported.details = cut(&last.details, 600);
+    }
+    if last.kind == "DONE" {
+        return;
+    }
+    let mut kinds = record.reports.iter().rev();
+    let url = kinds.find_map(|r| match r.kind.as_str() {
+        "PR" | "IN_REVIEW" => pull::find(&r.summary).or_else(|| pull::find(&r.details)),
+        _ => None,
+    });
+    record.session.pull = url.map(|url| Pull { url, state: None });
 }
 
 fn has_the_person(items: &[Item]) -> bool {

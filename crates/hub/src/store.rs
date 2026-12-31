@@ -243,6 +243,7 @@ mod tests {
                 actual: None,
                 state: State::Working,
                 reported: None,
+                pull: None,
                 plan: None,
                 item: None,
                 steps: vec![],

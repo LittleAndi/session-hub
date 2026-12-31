@@ -61,6 +61,10 @@ pub enum Request {
         session: String,
         answers: Vec<String>,
     },
+    /// The person needs no reminder of what the session waits for them to decide.
+    Seen { session: String },
+    /// The person looks at what needs them, so ask now what has become of the pull requests.
+    Look,
     /// End an orchestrator with its sessions and set it aside, or take it back.
     #[serde(rename = "put away")]
     PutAway { session: String, away: bool },

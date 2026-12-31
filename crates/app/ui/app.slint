@@ -108,6 +108,8 @@ export component App inherits Window {
     callback submit(id: string);
     callback pick(id: string, question: int, option: int);
     callback write(id: string, question: int, text: string);
+    callback seen(session: string);
+    callback look-at-needs();
 
     // The plan of the orchestrator that is shown.
     in property <bool> plan-open;
@@ -180,7 +182,7 @@ export component App inherits Window {
                 needs-shown: root.needs-open;
                 settings-shown: root.app-settings-open;
                 show-settings => { root.making = false; root.needs-open = false; root.open-app-settings(); }
-                show-needs => { root.making = false; root.app-settings-open = false; root.needs-open = true; }
+                show-needs => { root.making = false; root.app-settings-open = false; root.needs-open = true; root.look-at-needs(); }
                 choose(id) => { root.making = false; root.needs-open = false; root.app-settings-open = false; root.choose(id); input.focus(); }
                 new => { root.needs-open = false; root.begin-new(); }
                 fold(id) => { root.fold(id); }
@@ -228,6 +230,8 @@ export component App inherits Window {
                     submit(id) => { root.submit(id); }
                     pick(id, q, o) => { root.pick(id, q, o); }
                     write(id, q, text) => { root.write(id, q, text); }
+                    seen(id) => { root.seen(id); }
+                    link(url) => { root.link(url); }
                 }
                 if root.app-settings-open: SettingsPage {
                     settings: root.app-settings;
@@ -360,6 +364,8 @@ export component App inherits Window {
                                         submit => { root.submit(root.need.id); }
                                         pick(q, o) => { root.pick(root.need.id, q, o); }
                                         write(q, text) => { root.write(root.need.id, q, text); }
+                                        seen => { root.seen(root.need.session); }
+                                        link(url) => { root.link(url); }
                                     }
                                 }
                                 if root.problem != "": HorizontalLayout {

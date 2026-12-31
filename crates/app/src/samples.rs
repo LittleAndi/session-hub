@@ -1,12 +1,13 @@
 //! Made-up conversations for looking at the window without Claude Code. `session-hub --samples` shows them.
+use crate::clock;
 use hub_core::account::{Account, Limit, Window};
 use hub_core::commands::Command;
 use hub_core::conversation::{Item, Kind, describe_tool};
 use hub_core::plan::{Gate, Plan};
+use hub_core::pull::{Pull, PullState};
 use hub_core::session::{Mode, Need, Reported, Role, Session, Setup, State};
 use hub_core::steps::{Progress, Step};
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Sample {
     pub session: Session,
@@ -96,6 +97,17 @@ pub fn samples() -> Vec<Sample> {
         )
         .on("stock#88"),
         sample(
+            "91-many-articles",
+            Delivery,
+            Some("stock-service"),
+            Stopped,
+            vec![claude(
+                "The pull request is ready, and its checks are green.",
+            )],
+        )
+        .on("stock#91")
+        .reviewing(160),
+        sample(
             "Översätt hjälptexter",
             Orchestrator,
             None,
@@ -162,7 +174,7 @@ pub fn layout() -> Vec<Sample> {
                     "Merge and clean up",
                 ],
             )
-            .needing(vec![ask("l1", "AskUserQuestion", how_long, 2)]),
+            .needing(vec![ask("l1", "AskUserQuestion", how_long, waited(40))]),
         one("99", Delivery, runs, Working, "Running the tests.")
             .on("session-board#99")
             .at_step(
@@ -199,7 +211,7 @@ pub fn layout() -> Vec<Sample> {
             "The new table needs a migration.",
         )
         .on("orders-api#231")
-        .needing(vec![ask("l2", "Bash", update, 3)]),
+        .needing(vec![ask("l2", "Bash", update, waited(5))]),
         one("232", Delivery, import, Working, "The CSV format is moved.")
             .on("orders-api#232")
             .at_step(
@@ -289,7 +301,7 @@ fn bugs_plan() -> Plan {
         "questions":["#418 touches the payment service, which is being replaced. Take it now, or wait?"]});
     Plan {
         gate: Some(Gate {
-            since: 1,
+            since: waited(130),
             ..Plan::read(&plan)
                 .ok()
                 .and_then(|p| p.gate)
@@ -387,9 +399,13 @@ fn dated(mut items: Vec<Item>, end: u64) -> Vec<Item> {
     items
 }
 
+/// This many minutes ago, in microseconds since 1970.
+fn waited(minutes: u64) -> u64 {
+    clock::now().saturating_sub(minutes * 60) * 1_000_000
+}
+
 fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec<Item>) -> Sample {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let items = dated(items, now.map_or(0, |d| d.as_secs()).saturating_sub(300));
+    let items = dated(items, clock::now().saturating_sub(300));
     let session = Session {
         // The name does as id here.
         id: name.into(),
@@ -406,6 +422,7 @@ fn sample(name: &str, role: Role, parent: Option<&str>, state: State, items: Vec
         actual: None,
         state,
         reported: None,
+        pull: None,
         plan: None,
         item: None,
         steps: vec![],
@@ -432,6 +449,24 @@ impl Sample {
         self.session.reported = Some(Reported {
             kind: kind.into(),
             summary: summary.into(),
+            ..Reported::default()
+        });
+        self
+    }
+    /// Waits for the person to decide on its pull request since this many minutes.
+    fn reviewing(mut self, minutes: u64) -> Self {
+        self.session.reported = Some(Reported {
+            kind: "IN_REVIEW".into(),
+            summary: "Answers for up to 500 articles at once, ready to merge".into(),
+            details: "Merge it now, or wait until the peak is over? It changes the answer that the old endpoint \
+                      gives, and I recommend now. https://github.com/example/stock/pull/97"
+                .into(),
+            at: waited(minutes) / 1_000_000,
+            seen: false,
+        });
+        self.session.pull = Some(Pull {
+            url: "https://github.com/example/stock/pull/97".into(),
+            state: Some(PullState::Open),
         });
         self
     }
@@ -508,7 +543,7 @@ fn question() -> Need {
                 {"label":"Email","description":""},
                 {"label":"Printed in store","description":"Needs a new template on the printers"},
                 {"label":"My pages","description":""}]}]}),
-        asked: 2,
+        asked: waited(50),
     }
 }
 
@@ -518,7 +553,7 @@ fn permission() -> Need {
         tool: "PowerShell".into(),
         input: json!({"command":"dotnet ef migrations add GiftCardBalance --project src/Checkout.Data --startup-project src/Checkout.Api --output-dir Migrations/2026 ; if ($LASTEXITCODE -eq 0) { dotnet ef database update --project src/Checkout.Data --startup-project src/Checkout.Api }",
             "description":"Add the migration and update the local database"}),
-        asked: 1,
+        asked: waited(95),
     }
 }
 
@@ -541,7 +576,7 @@ fn plan() -> Plan {
         "questions":["How long should a reservation be kept when an order is changed?"]}))
     .expect("a plan");
     if let Some(gate) = &mut plan.gate {
-        gate.since = 4;
+        gate.since = waited(7);
     }
     plan
 }
@@ -553,7 +588,7 @@ fn change() -> Need {
         input: json!({"file_path":"C:\\Workspace\\webshop\\src\\Checkout.Api\\Payments.cs",
             "old_string":"var due = order.Total;",
             "new_string":"var due = order.Total - giftCard.Balance;\nif (due < 0) due = 0;"}),
-        asked: 3,
+        asked: waited(49),
     }
 }
 
