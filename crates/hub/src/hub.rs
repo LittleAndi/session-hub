@@ -389,7 +389,7 @@ impl Inner {
             if let Some((_, failed)) = &mut self.sessions[at].pull_asked {
                 *failed = true;
             }
-            return;
+            return self.done_without_answer(at, url);
         };
         let before = pull.state.replace(state);
         if before == Some(state) {
@@ -428,6 +428,26 @@ impl Inner {
         if self.sessions[at].is_done() {
             self.tidy();
         }
+    }
+
+    /// Session `at` says that it is done, and nobody can tell what became of its pull request. Then its word counts, and
+    /// the orchestrator is told once if something waited for it.
+    fn done_without_answer(&mut self, at: usize, url: &str) {
+        let r = &self.sessions[at].record;
+        let done = r.reports.last().is_some_and(|l| l.kind == "DONE");
+        let parent = r.session.parent.as_ref().and_then(|p| self.find(p).ok());
+        let Some(parent) = parent.filter(|&p| done && !self.ready_after(p, at).is_empty()) else {
+            return;
+        };
+        self.sessions[at].record.reports.push(Report {
+            kind: PULL.into(),
+            summary: "could not be looked up, so what the session says counts".into(),
+            details: url.into(),
+            at: now() / 1_000_000,
+            delivered: false,
+        });
+        self.save(at);
+        self.pass_on_reports(parent);
     }
 
     /// The conversation goes on in a new process at the next message.
@@ -2377,7 +2397,7 @@ impl Inner {
                     .as_ref()
                     .is_some_and(|p| p.state.is_none());
                 let ready = self.ready_after(to, at);
-                if matches!(r.kind.as_str(), "DONE" | PULL) && !asks && !ready.is_empty() {
+                if (r.kind == PULL || r.kind == "DONE" && !asks) && !ready.is_empty() {
                     text = format!(
                         "{}\n\nThis was the last that these items in your plan waited for: {}",
                         text.trim_end(),
