@@ -20,6 +20,7 @@ mod picture;
 mod plan;
 mod rows;
 mod samples;
+mod steps;
 mod window;
 mod words;
 
