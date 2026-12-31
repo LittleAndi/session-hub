@@ -4,6 +4,8 @@
 
 /// How messages from the hub begin.
 pub const MARK: &str = "[hub]";
+/// Comes after the person's words when the orchestrator quoted only a part of them. The quote follows.
+pub const PART: &str = "[hub] The part of it that the orchestrator means for you:";
 const START: &str = "[hub] The person wrote this to the orchestrator ";
 const END: &str = "\n\n[hub] End of the person's words";
 

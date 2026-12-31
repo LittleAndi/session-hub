@@ -1492,7 +1492,7 @@ impl Inner {
             String::new()
         } else {
             let part = passed::unmarked(quote);
-            format!("{MARK} The part of it that the orchestrator means for you:\n\n{part}\n\n")
+            format!("{}\n\n{part}\n\n", passed::PART)
         };
         let name = &r.record.session.name;
         Ok(passed::wrap(&item.text, name, later, &part))

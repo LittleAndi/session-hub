@@ -109,6 +109,17 @@ impl Window {
                 }
             });
         });
+        app.on_go_to(|name| {
+            with(|w| {
+                let theirs = |s: &Session| {
+                    s.name == name.as_str() && s.parent.as_deref() == Some(w.selected.as_str())
+                };
+                let found = w.entries.iter().find(|e| theirs(&e.session));
+                if let Some(id) = found.map(|e| e.session.id.clone()) {
+                    w.choose(&id);
+                }
+            });
+        });
         app.on_fold(|id| with(|w| w.fold(&id)));
         app.on_send(|text| with(|w| w.send(&text)));
         app.set_can_browse(cfg!(windows));
