@@ -364,6 +364,7 @@ mod tests {
                 notes: vec![],
                 fresh: false,
                 earlier: vec![],
+                questions: vec![],
                 put_away: false,
                 needs: vec![],
             },

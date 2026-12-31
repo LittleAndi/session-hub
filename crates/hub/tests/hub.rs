@@ -2308,6 +2308,77 @@ fn an_item_can_start_when_nobody_can_ask_about_the_pull_request() {
 }
 
 #[test]
+fn a_question_waits_while_the_orchestrator_goes_on() {
+    let folder = Folder::new();
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let id = create(&hub, session_in(&folder)).unwrap();
+    let ask = |window: &mut Window, input: serde_json::Value, answer: &str| {
+        send(&hub, &id, &call("ask", input)).unwrap();
+        window.until(answer, |w| {
+            w.state == State::Idle && w.last().text.contains(answer)
+        });
+    };
+    let question = |name: &str| {
+        json!({"name":name,"question":format!("Now with {name}?"),"recommend":1,"why":"w",
+            "choices":[{"label":"Yes","leads_to":"a"},{"label":"No","leads_to":"b"}]})
+    };
+    let left = |hub: &Hub| session(hub, "Beställningar").questions;
+    let plan =
+        json!({"waiting_for_go":true,"items":[{"repo":"shop","id":"1","title":"T","start":"now"}]});
+    send(&hub, &id, &call("plan", plan)).unwrap();
+    window.until("plan", |w| {
+        w.state == State::Idle && w.last().text.contains("The person sees the plan")
+    });
+    for name in ["one", "two", "three"] {
+        ask(&mut window, question(name), "The person sees the question");
+    }
+    ask(
+        &mut window,
+        json!({"name":"three","withdraw":true}),
+        "no longer sees",
+    );
+    assert_eq!(session(&hub, "Beställningar").state, State::Idle);
+    assert_eq!(left(&hub).len(), 2);
+    // An answer to a question isn't the go for the plan.
+    let heard = |hub: &Hub| {
+        let plan = session(hub, "Beställningar").plan.unwrap();
+        plan.gate.unwrap().heard
+    };
+    let before = heard(&hub);
+    quit(&hub);
+
+    let hub = hub_in(&folder);
+    let mut window = Window::on_only(&hub, "Beställningar");
+    let answer = |need: &str, answer: Answer| {
+        let (session, need) = (id.clone(), need.to_string());
+        hub.ask(Request::Answer {
+            session,
+            need,
+            answer,
+            pictures: vec![],
+        })
+    };
+    let (one, two) = (left(&hub)[0].id.clone(), left(&hub)[1].id.clone());
+    let chosen = |q: &str| Answer::Choose([(q.to_string(), "Yes".to_string())].into());
+    assert!(answer(&one, chosen("Another?")).is_err());
+    assert!(answer(&one, Answer::Allow).is_err());
+    answer(&one, chosen("Now with one?")).unwrap();
+    window.until_said("You said: Now with one?\nYes");
+    let said = window.items.iter().rfind(|i| i.kind == Kind::User);
+    assert_eq!(said.unwrap().asked, ["Now with one?"]);
+    assert_eq!(heard(&hub), before);
+    assert!(answer(&one, chosen("Now with one?")).is_err());
+    answer(&two, Answer::Refuse).unwrap();
+    window.until("refused", |w| {
+        let told = "chose not to answer your question two";
+        w.state == State::Idle && w.items.iter().any(|i| i.text.contains(told))
+    });
+    assert!(left(&hub).is_empty());
+    quit(&hub);
+}
+
+#[test]
 fn an_orchestrator_cannot_approve_its_own_plan() {
     let folder = Folder::new();
     let hub = hub_in(&folder);

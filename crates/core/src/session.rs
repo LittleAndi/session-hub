@@ -5,6 +5,7 @@ use crate::conversation::Item;
 use crate::notes::Note;
 use crate::plan::Plan;
 use crate::pull::{Pull, PullState};
+use crate::question::Question;
 use crate::settings::{Settings, Told};
 use crate::steps::Step;
 use serde::{Deserialize, Serialize};
@@ -133,6 +134,9 @@ pub struct Session {
     pub put_away: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs: Vec<Need>,
+    /// What an orchestrator has asked the person while it goes on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
 }
 
 impl Session {
