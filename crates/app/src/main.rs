@@ -65,7 +65,7 @@ fn run_hub() -> Result<(), Box<dyn Error>> {
         idle: None,
         ask_pull: hub::pulls::ask,
     };
-    match Server::start(config) {
+    match Server::start(config, version::VERSION) {
         Ok(server) => server.wait(),
         // Two windows may have started one each.
         Err(StartError::AlreadyRunning) => {}
@@ -81,7 +81,7 @@ fn quit_hub() -> Result<(), Box<dyn Error>> {
         let _ = tx.send(e);
     });
     let mut events = std::iter::from_fn(|| events.recv_timeout(Duration::from_secs(5)).ok());
-    if !events.any(|e| matches!(e, Event::Connected)) {
+    if !events.any(|e| matches!(e, Event::Connected(_))) {
         println!("No hub is running.");
         return Ok(());
     }
@@ -109,6 +109,7 @@ fn new_app() -> Result<App, slint::PlatformError> {
         look.set_mono(first_font(&["Inconsolata", "DejaVu Sans Mono"]));
     }
     app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.set_build(window::build_in_words(version::VERSION).into());
     app.set_claude_missing(claude_path().is_none());
     #[cfg(windows)]
     later(|_| icon::set());
@@ -169,13 +170,13 @@ fn show_samples(name: Option<String>, picture: Option<String>) -> Result<(), Box
     modules::open(&app, &std::env::temp_dir().join("session-hub-samples"));
     let nobody = |_, done: window::Done| done(Err("There is no hub behind the samples.".into()));
     Window::open(&app, Box::new(nobody), None);
+    // The same for every commit, so that pictures can be compared.
+    app.set_build(window::build_in_words(samples::VERSION).into());
     let name = name.unwrap_or_else(|| "checkout".into());
     let state = name.strip_prefix("layout/").map(str::to_string);
-    if let Some(file) = picture {
-        picture::take(&app, file.into());
-    }
+    let shown = app.as_weak();
     slint::invoke_from_event_loop(move || {
-        event(Event::Connected);
+        event(Event::Connected(samples::VERSION.into()));
         event(Event::Update(Update::Account {
             account: samples::account(),
         }));
@@ -206,6 +207,10 @@ fn show_samples(name: Option<String>, picture: Option<String>) -> Result<(), Box
             Some(state) => w.show_layout(&state),
             None => w.choose(&name),
         });
+        // Not before, or a busy PC may have the empty window settle first.
+        if let Some(file) = picture {
+            picture::take(&shown.unwrap(), file.into());
+        }
     })?;
     Ok(app.run()?)
 }

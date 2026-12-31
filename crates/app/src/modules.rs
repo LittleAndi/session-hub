@@ -102,7 +102,7 @@ pub fn news_of(e: &Event) -> Option<News> {
 
 fn from_hub(e: &Event) -> Option<News> {
     match e {
-        Event::Connected => Some(News::Connected),
+        Event::Connected(_) => Some(News::Connected),
         Event::Lost => Some(News::Lost),
         Event::Update(Update::Whole { session, .. } | Update::Changed { session }) => {
             Some(News::Session(Box::new(session.clone())))
@@ -290,7 +290,7 @@ mod tests {
     fn a_new_session_differs_from_one_that_was_there() {
         let (mut host, [all]) = listeners([""]);
         for e in [
-            Event::Connected,
+            Event::Connected("".into()),
             whole("a"),
             whole("b"),
             Event::Update(Update::All),
@@ -307,7 +307,7 @@ mod tests {
 
         for e in [
             Event::Lost,
-            Event::Connected,
+            Event::Connected("".into()),
             whole("a"),
             whole("c"),
             Event::Update(Update::All),
@@ -324,7 +324,7 @@ mod tests {
     #[test]
     fn with_an_older_hub_no_session_counts_as_new() {
         let (mut host, [all]) = listeners([""]);
-        for e in [Event::Connected, whole("a"), whole("b")] {
+        for e in [Event::Connected("".into()), whole("a"), whole("b")] {
             hear(&mut host, e);
         }
         assert_eq!(heard(&all), ["connected", "known a", "known b"]);
@@ -412,7 +412,12 @@ mod tests {
     #[test]
     fn one_that_panics_is_dropped_and_the_others_go_on() {
         let (mut host, [first, bad, last]) = listeners(["", "known b", ""]);
-        for e in [Event::Connected, whole("a"), whole("b"), whole("c")] {
+        for e in [
+            Event::Connected("".into()),
+            whole("a"),
+            whole("b"),
+            whole("c"),
+        ] {
             hear(&mut host, e);
         }
         let all = ["connected", "known a", "known b", "known c"];
@@ -437,7 +442,7 @@ mod tests {
         }
         let (mut host, [other]) = listeners([""]);
         host.modules.insert(0, Box::new(Twice));
-        hear(&mut host, Event::Connected);
+        hear(&mut host, Event::Connected("".into()));
         assert_eq!(heard(&other), ["connected"]);
         assert_eq!(host.modules.len(), 1);
     }
